@@ -86,6 +86,13 @@ Scenarios use **`astdb.json`** per scenario (`family/key` → value). See `fixtu
 | `concur-maxin-tenant-busy` | Ingress + `maxin=1` + count 2 | `PBX3_CONCUR_LIMIT` tenant + Busy |
 | `concur-maxin-instance-busy` | Ingress + instance `maxin=1` | `PBX3_CONCUR_LIMIT` instance + Busy |
 | `concur-maxout-tenant-busy` | OutTrunk + `maxout=1` + count 2 | `PBX3_CONCUR_LIMIT` tenant out + Busy; no Dial |
+| `record-tenant-in` | LepDial + tenant `callrecord_1=In` | MixMonitor (legacy In → Inbound) |
+| `record-ext-none` | LepDial + tenant Both + ext None | no MixMonitor |
+| `record-ext-inbound` | LepDial + tenant None + ext Inbound | MixMonitor |
+| `record-outbound-pkey` | OutTrunk + callerid pkey + ext Outbound | MixMonitor (pkey lookup) |
+| `record-queue-inbound` | Queue AGI no-args + tenant None + queue Inbound | MixMonitor |
+| `record-queue-none` | Queue AGI no-args + tenant Both + queue None | no MixMonitor |
+| `record-queue-default` | Queue AGI no-args + tenant Inbound + queue default | MixMonitor |
 
 Optional per-scenario: **`variables.json`** (GET VARIABLE replies), **`env.json`** (process env), **`seed_patch.sql`**.
 

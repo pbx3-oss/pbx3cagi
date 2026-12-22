@@ -1,0 +1,3 @@
+must-not EXEC MixMonitor
+must SET VARIABLE PBX3_DIAL "PJSIP/testex01,20,ktT"
+exit 0
