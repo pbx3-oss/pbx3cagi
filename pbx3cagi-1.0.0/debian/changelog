@@ -3,8 +3,12 @@ pbx3cagi (1.0.0-26) stable; urgency=medium
   * InNormalize: apply trunks.inbound_transform (same mangle grammar as
     outbound) to dialled DID before Goto Ingress — solo NSN→+E.164.
   * Unit tests: Brindley 0208… → +44…; already-+ idempotent.
+  * MixMonitor-only capture: tenant callrecord_1 default plus ipphone/queue
+    devicerec overrides; Asterisk Monitor in/out merge is unused.
+  * Queue SetRecord: look up queue.devicerec by queue pkey (agi_extension),
+    not the originally dialled DID in agi_dnid.
 
- -- Aelintra Telecom Limited <support@aelintra.com>  Tue, 10 Nov 2026 16:30:00 -0500
+ -- Aelintra Telecom Limited <support@aelintra.com>  Wed, 23 Dec 2026 12:25:00 -0500
 
 pbx3cagi (1.0.0-25) stable; urgency=medium
 
