@@ -2226,6 +2226,26 @@ static void load_ipphone_devicerec(agi_session_t *s, const char *key, char *out,
     }
 }
 
+static void load_queue_devicerec(agi_session_t *s, char *out, size_t outsz)
+{
+    const char *raw;
+
+    out[0] = '\0';
+    if (s->call->extension[0] == '\0')
+    {
+        return;
+    }
+    /* Queue AGI runs on the queue pkey. agi_dnid stays the originally dialled DID. */
+    raw = sqlQueryBind2(
+        "SELECT devicerec FROM Queue WHERE pkey=? AND cluster=?",
+        s->call->extension,
+        s->call->myCluster);
+    if (raw != NULL && rescols[0][0] != '\0')
+    {
+        strlcpy(out, rescols[0], outsz);
+    }
+}
+
 static void ensure_monitor_dir(const char *tenant)
 {
     char dir[MAX_FILENAME_LEN] = {'\0'};
@@ -2291,8 +2311,7 @@ char * SetRecord(agi_session_t *s, char *key, char *compass)
     }
     else
     {
-        sqlQueryBind2("SELECT devicerec FROM Queue WHERE pkey=? AND cluster=?", s->call->agi_dnid, s->call->myCluster);
-        strlcpy(devicerec, rescols[0], sizeof(devicerec));
+        load_queue_devicerec(s, devicerec, sizeof(devicerec));
     }
 
     snprintf(vmsg, sizeof(vmsg), "devicerec is %s",devicerec);

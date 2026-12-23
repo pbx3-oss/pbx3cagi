@@ -91,6 +91,7 @@ Scenarios use **`astdb.json`** per scenario (`family/key` → value). See `fixtu
 | `record-ext-inbound` | LepDial + tenant None + ext Inbound | MixMonitor |
 | `record-outbound-pkey` | OutTrunk + callerid pkey + ext Outbound | MixMonitor (pkey lookup) |
 | `record-queue-inbound` | Queue AGI no-args + tenant None + queue Inbound | MixMonitor |
+| `record-queue-inbound-did` | Queue AGI no-args + DID `agi_dnid` + queue pkey `agi_extension` + tenant None + queue Inbound | MixMonitor; filename `{calledid}` stays the DID |
 | `record-queue-none` | Queue AGI no-args + tenant Both + queue None | no MixMonitor |
 | `record-queue-default` | Queue AGI no-args + tenant Inbound + queue default | MixMonitor |
 

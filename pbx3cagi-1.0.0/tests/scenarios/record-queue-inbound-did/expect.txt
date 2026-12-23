@@ -1,0 +1,4 @@
+must EXEC MixMonitor
+must 55501999-1100.wav
+must-not 1000-1100.wav
+exit 0
