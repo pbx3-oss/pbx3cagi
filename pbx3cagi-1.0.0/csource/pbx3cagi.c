@@ -22,6 +22,8 @@
 #include <strings.h>
 #include <time.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <errno.h>
 #include <unistd.h>
 #include "pbx3cagi.h"
 #include "agi_helpers.h"
@@ -2170,21 +2172,91 @@ void PrepDial(agi_session_t *s, char *number, char *type, char *twin, char *vmbo
     return;
 }
 
+/* MixMonitor-only: Monitor / OTR pause-resume are gone. Map legacy tokens. */
+static void normalize_callrecord(char *dst, size_t dstsz, const char *src)
+{
+    if (src == NULL || src[0] == '\0' || !strcmp(src, "None"))
+    {
+        strlcpy(dst, "None", dstsz);
+        return;
+    }
+    if (!strcmp(src, "In") || !strcmp(src, "Inbound"))
+    {
+        strlcpy(dst, "Inbound", dstsz);
+        return;
+    }
+    if (!strcmp(src, "Out") || !strcmp(src, "Outbound"))
+    {
+        strlcpy(dst, "Outbound", dstsz);
+        return;
+    }
+    if (!strcmp(src, "Both") || !strcmp(src, "OTR") || !strcmp(src, "OTRR"))
+    {
+        strlcpy(dst, "Both", dstsz);
+        return;
+    }
+    strlcpy(dst, src, dstsz);
+}
+
+static void load_ipphone_devicerec(agi_session_t *s, const char *key, char *out, size_t outsz)
+{
+    const char *raw;
+
+    out[0] = '\0';
+    if (key == NULL || key[0] == '\0')
+    {
+        return;
+    }
+    raw = sqlQueryBind2(
+        "SELECT devicerec FROM ipphone WHERE cluster=? AND shortuid=?",
+        s->call->myCluster,
+        key);
+    if (raw != NULL && rescols[0][0] != '\0')
+    {
+        strlcpy(out, rescols[0], outsz);
+        return;
+    }
+    raw = sqlQueryBind2(
+        "SELECT devicerec FROM ipphone WHERE cluster=? AND pkey=?",
+        s->call->myCluster,
+        key);
+    if (raw != NULL && rescols[0][0] != '\0')
+    {
+        strlcpy(out, rescols[0], outsz);
+    }
+}
+
+static void ensure_monitor_dir(const char *tenant)
+{
+    char dir[MAX_FILENAME_LEN] = {'\0'};
+
+    if (mkdir("/var/spool/asterisk/monitor", 0755) != 0 && errno != EEXIST)
+    {
+        snprintf(vmsg, sizeof(vmsg), "mkdir monitor spool failed errno=%d", errno);
+        DebugFunctionMsg(__FUNCTION__, vmsg);
+    }
+    if (tenant == NULL || tenant[0] == '\0')
+    {
+        return;
+    }
+    snprintf(dir, sizeof(dir), "/var/spool/asterisk/monitor/%s", tenant);
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+    {
+        snprintf(vmsg, sizeof(vmsg), "mkdir monitor/%s failed errno=%d", tenant, errno);
+        DebugFunctionMsg(__FUNCTION__, vmsg);
+    }
+}
+
 char * SetRecord(agi_session_t *s, char *key, char *compass)
 {
 
 /**
- *   As of Asterisk 21, MONITOR is no longer supported.   This has forced a rewrite of this code.
- * 
- *     https://www.asterisk.org/monitor-is-deprecated-farewell/
- * 
- *  You should also familiarize yourself with PCI DSS if you plan on recording where financial data is exchanged in the call
- *  
+ *  MixMonitor writes one mixed wav. Asterisk Monitor (in/out files, pause/resume)
+ *  is unused and treated as gone.
+ *
+ *  PCI: financial capture belongs with a specialist third party, or do not
+ *  record inbound calls that carry card data.
  *     https://www.pcisecuritystandards.org/standards/
- * 
- *  If you are planning to take sensitive financial info over the phone you should use a specialist third party to mask the 
- *  spoken/DTMF input and to do the checking for you.  It's relatively easy withiin Asterisk but it does need some setup. 
- *  The other alternative is to simply NOT record inbound calls which are likely to involve any kind of financial detail. 
  */
 
     DebugFunctionTrace(__FUNCTION__);
@@ -2194,116 +2266,61 @@ char * SetRecord(agi_session_t *s, char *key, char *compass)
     char devicerec[16] = {'\0'};
     char callRecord[16] = {'\0'};
     char soundFile[MAX_FILENAME_LEN] = {'\0'};
-    char execFile[MAX_FILENAME_LEN] = {'\0'};
     char filename[MAX_FILENAME_LEN] = {'\0'};
-    //    char recFilename[MAX_FILENAME_LEN] = {'\0'};
-    char filework[MAX_FILENAME_LEN] = {'\0'};
-    //    char recChannel[64] = {'\0'};
-    //    char recChanname[64] = {'\0'};
-    char dialChar[2] = {'\0'};
     char dialString[2] = {'\0'};
     char *pdial = &dialString[0];
     int record = 0;
+    int is_queue = 0;
 
     time_t now;
     now = time(0);
 
 /**
- *   Check default recording setting from the cluster
- *   callrecord1    'in:None,OTR,OTRR,Inbound,Outbound,Both'
- *   myCluster is the dialplan context = cluster.shortuid; load_cluster_cfg matches pkey OR shortuid.
+ *   Tenant default: cluster.callrecord_1
+ *   Stored as None / Inbound / Outbound / Both. Legacy In / Out still accepted.
+ *   myCluster is the dialplan context = cluster.shortuid.
  */
-    strlcpy(callRecord, g_cluster_cfg.callrecord_1, sizeof(callRecord));
+    normalize_callrecord(callRecord, sizeof(callRecord), g_cluster_cfg.callrecord_1);
     snprintf(vmsg, sizeof(vmsg), "callrecord1 is %s",callRecord);
     DebugFunctionMsg(__FUNCTION__, vmsg);
 
-/**
- *  Check if terget is a queue
- */
-    if (strcmp(key, "Qexec")) 
+    is_queue = (key != NULL && !strcmp(key, "Qexec"));
+    if (!is_queue)
     {
-/**
- *  Check phone recording setting
- */
-        sqlQueryBind1("SELECT devicerec FROM ipphone WHERE shortuid=?", key);
-        strlcpy(devicerec, rescols[0], sizeof(devicerec));
-    } 
+        load_ipphone_devicerec(s, key, devicerec, sizeof(devicerec));
+    }
     else
     {
-/**
- *  Check Queue recording setting
- *  and copy the key ("Qexec") to the beginning of the filename var
- *  This will used later by the sweeper task (MONITOR_EXEC) to rename the file and
- *  add the queuename and agent (if any)
- */
-        strcpy(filename, key);
         sqlQueryBind2("SELECT devicerec FROM Queue WHERE pkey=? AND cluster=?", s->call->agi_dnid, s->call->myCluster);
-        strlcpy(devicerec, rescols[0], sizeof(devicerec));        
+        strlcpy(devicerec, rescols[0], sizeof(devicerec));
     }
 
     snprintf(vmsg, sizeof(vmsg), "devicerec is %s",devicerec);
     DebugFunctionMsg(__FUNCTION__, vmsg);
-/**
- *  device recording is off - exit
- */
+
     if (!strcmp(devicerec, "None"))
     {
         return pdial;
     }
-/**
- *  If there's a rec value in the phone, use it
- */
-    if (strcmp(devicerec, "")) 
+    if (strcmp(devicerec, "") && strcmp(devicerec, "default"))
     {
-        if (strcmp(devicerec, "default"))
-        {
-            strlcpy(callRecord, devicerec, sizeof(callRecord));
-        }
+        normalize_callrecord(callRecord, sizeof(callRecord), devicerec);
     }
-    snprintf(vmsg, sizeof(vmsg), "callrecord1 is set to %s",devicerec);
+    snprintf(vmsg, sizeof(vmsg), "effective callrecord is %s", callRecord);
     DebugFunctionMsg(__FUNCTION__, vmsg);
 
-
-
-/**
- * Set a char (dialChar) to use later when constructing the dialstring
- * OTR W = callee, w = caller
- * check if call is inbound or outbound and set accordingly
- *
- */ 
-    strlcpy(dialChar, "W", sizeof(dialChar));
-    if (!strcmp(compass, "Inbound"))
-    {
-        strlcpy(dialChar, "w", sizeof(dialChar));
-    }
-
-/**
- * 
- *  Regular call 
- */
- 
-    if (!strcmp(callRecord, "OTR"))
-    {
-        strlcpy(dialString, dialChar, sizeof(dialString));
-    }
     if (!strcmp(callRecord, compass) || !strcmp(callRecord, "Both"))
     {
         record = 1;
     }
 
-
-
     if (record)
     {
-        snprintf(filework, sizeof(filework), "%d-%s-%s-%s", (int)time(&now), s->call->myCluster, s->call->agi_dnid, s->call->callerid);
-        strlcat(filename, filework, sizeof(filename));
-
-        /**
-         * FILE refs MUST BE CHANGED *DONE*
-         */
+        snprintf(filename, sizeof(filename), "%d-%s-%s-%s",
+                 (int)time(&now), s->call->myCluster, s->call->agi_dnid, s->call->callerid);
+        ensure_monitor_dir(s->call->myCluster);
         snprintf(soundFile, sizeof(soundFile), " /var/spool/asterisk/monitor/%s/%s.wav", s->call->myCluster, filename);
         agi_exec(s, "MixMonitor", soundFile);
-
     }
     return pdial;
 }

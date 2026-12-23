@@ -1,4 +1,5 @@
 must SET VARIABLE PBX3_DIAL "PJSIP/testex01,,cktT"
 must-not EXEC Dial
 must-not EXEC Voicemail
+must-not EXEC MixMonitor
 exit 0

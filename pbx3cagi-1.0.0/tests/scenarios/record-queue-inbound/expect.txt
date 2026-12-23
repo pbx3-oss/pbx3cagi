@@ -1,0 +1,2 @@
+must EXEC MixMonitor
+exit 0
