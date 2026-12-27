@@ -1601,6 +1601,7 @@ void PrefixDial(agi_session_t *s)
 
 typedef struct {
     const char *e164;
+    const char *secondary;
     const char *home_cc;
     int denied;
 } cos_deny_row_t;
@@ -1609,7 +1610,9 @@ static int cos_row_deny(void *v)
 {
     cos_deny_row_t *c = (cos_deny_row_t *)v;
 
-    if (cos_dialplan_denies(c->e164, rescols[0], c->home_cc))
+    if (cos_dialplan_denies(c->e164, rescols[0], c->home_cc) ||
+        (c->secondary != NULL && c->secondary[0] != '\0' &&
+         cos_dialplan_denies(c->secondary, rescols[0], c->home_cc)))
     {
         c->denied = 1;
         return 1;
@@ -1704,7 +1707,17 @@ static int cos_lookup_phone_profile(agi_session_t *s, const char *id, char *prof
 /**
  * CoS deny after Mangle. Returns 1 if the call was congested/hung up.
  */
-static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
+static int pbx3_cos_reject(agi_session_t *s)
+{
+    agi_set_variable(s, "PBX3_COS_DENY", "1");
+    agi_exec(s, "Playtones", "congestion");
+    agi_exec(s, "Hangup", "");
+    return 1;
+}
+
+static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
+                         const char *trunk, const char *technology,
+                         const char *peername, const char *preSel)
 {
     char cosstart[8] = {'\0'};
     char emergency[128] = {'\0'};
@@ -1716,6 +1729,15 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
     int closed;
     const char *sql;
     cos_deny_row_t row;
+    int fleet;
+    int intersite;
+    int mapping;
+    char dialed[MAX_EXT_LEN] = {'\0'};
+    char mappings[MAX_SQL_CLEN] = {'\0'};
+    char mapped[MAX_EXT_LEN] = {'\0'};
+    char check[MAX_EXT_LEN] = {'\0'};
+    char secondary[MAX_EXT_LEN] = {'\0'};
+    char derived[MAX_EXT_LEN] = {'\0'};
 
     strlcpy(cosstart, sqlQueryBind1("SELECT cosstart FROM globals WHERE pkey=?", "global"),
             sizeof(cosstart));
@@ -1731,10 +1753,117 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
         return 0;
     }
 
-    if (e164 == NULL || e164[0] == '\0')
+    intersite = (technology != NULL &&
+                 (!strcmp(technology, "SailToSail") || !strcmp(technology, "InterSARK"))) ||
+                (trunk != NULL && (!strncmp(trunk, "SbcSiteOut", 10) || !strcmp(trunk, "SiteRing"))) ||
+                (peername != NULL && (!strncmp(peername, "SbcSiteOut", 10) || !strcmp(peername, "SiteRing")));
+
+    strlcpy(home_cc, g_cluster_cfg.countrycode[0] != '\0' ? g_cluster_cfg.countrycode : "44",
+            sizeof(home_cc));
+    strlcpy(dialed, habit ? habit : "", sizeof(dialed));
+    if (preSel != NULL && preSel[0] != '\0' && !strncmp(dialed, preSel, strlen(preSel)))
     {
-        return 0;
+        memmove(dialed, dialed + strlen(preSel), strlen(dialed + strlen(preSel)) + 1);
     }
+
+    if (intersite)
+    {
+        /* Preserve existing intersite behaviour. */
+        if (e164 == NULL || e164[0] == '\0')
+        {
+            return 0;
+        }
+        strlcpy(check, e164, sizeof(check));
+    }
+    else
+    {
+        fleet = pbx3_fleet_mode();
+        /* CAGI is released before the matching pbx3 package; an older DB has no cos_map. */
+        if (!strcmp(sqlQueryBind1("SELECT name FROM pragma_table_info('trunks') WHERE name=?", "cos_map"),
+                    "cos_map"))
+        {
+            strlcpy(mappings, sqlQueryBind1("SELECT cos_map FROM trunks WHERE pkey=?", trunk ? trunk : ""),
+                    sizeof(mappings));
+        }
+        mapping = cos_lookup_mapping(mappings, dialed, mapped, sizeof(mapped));
+        if (!mapping && habit != NULL && strcmp(habit, dialed))
+        {
+            mapping = cos_lookup_mapping(mappings, habit, mapped, sizeof(mapped));
+        }
+
+        if (e164 != NULL && e164[0] != '\0')
+        {
+            if (mapping == 2)
+            {
+                /* A registered service code must remain that code or become +E.164. */
+                if (!strcmp(e164, mapped))
+                {
+                    strlcpy(check, mapped, sizeof(check));
+                }
+                else if (cos_is_e164(e164))
+                {
+                    strlcpy(check, e164, sizeof(check));
+                    strlcpy(secondary, mapped, sizeof(secondary));
+                }
+                else if (!fleet && cos_derive_e164(derived, sizeof(derived), e164, home_cc))
+                {
+                    strlcpy(check, derived, sizeof(check));
+                    strlcpy(secondary, mapped, sizeof(secondary));
+                }
+            }
+            else if (fleet)
+            {
+                if (cos_is_e164(e164))
+                {
+                    strlcpy(check, e164, sizeof(check));
+                    if (mapping == 1)
+                    {
+                        strlcpy(secondary, mapped, sizeof(secondary));
+                    }
+                }
+            }
+            else if (mapping == 1)
+            {
+                strlcpy(check, mapped, sizeof(check));
+                if (cos_is_e164(e164))
+                {
+                    strlcpy(secondary, e164, sizeof(secondary));
+                }
+                else if (cos_derive_e164(derived, sizeof(derived), e164, home_cc))
+                {
+                    strlcpy(secondary, derived, sizeof(secondary));
+                }
+            }
+            else if (cos_is_e164(e164))
+            {
+                strlcpy(check, e164, sizeof(check));
+            }
+            else if (e164[0] != '+')
+            {
+                int have_dialed = cos_derive_e164(check, sizeof(check), dialed, home_cc);
+                int have_sent = cos_derive_e164(derived, sizeof(derived), e164, home_cc);
+                if (have_dialed && have_sent && strcmp(check, derived))
+                {
+                    strlcpy(secondary, derived, sizeof(secondary));
+                }
+                else if (!have_dialed && have_sent)
+                {
+                    strlcpy(check, derived, sizeof(check));
+                }
+            }
+        }
+
+        if (check[0] == '\0')
+        {
+            snprintf(vmsg, sizeof(vmsg),
+                     "CoS deny reason=%s trunk=%.40s number=%.40s habit=%.40s country=%.7s",
+                     fleet ? "fleet-requires-e164" : "cannot-derive-e164",
+                     trunk ? trunk : "", e164 ? e164 : "", habit ? habit : "", home_cc);
+            DebugFunctionMsg(__FUNCTION__, vmsg);
+            return pbx3_cos_reject(s);
+        }
+    }
+
 
     cos_endpoint_from_channel(s->call->channel, endpoint, sizeof(endpoint));
     found_phone = cos_lookup_phone_profile(s, endpoint, profile, sizeof(profile));
@@ -1759,10 +1888,8 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
     strlcpy(state, DBGet(s, s->call->myCluster, "STATE"), sizeof(state));
     closed = !strcmp(state, "CLOSED");
 
-    strlcpy(home_cc, g_cluster_cfg.countrycode[0] != '\0' ? g_cluster_cfg.countrycode : "44",
-            sizeof(home_cc));
-
-    row.e164 = e164;
+    row.e164 = check;
+    row.secondary = secondary;
     row.home_cc = home_cc;
     row.denied = 0;
 
@@ -1786,12 +1913,9 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
     }
 
     snprintf(vmsg, sizeof(vmsg), "CoS deny e164=%s habit=%s profile=%s closed=%d",
-             e164, habit ? habit : "", profile, closed);
+             check, habit ? habit : "", profile, closed);
     DebugFunctionMsg(__FUNCTION__, vmsg);
-    agi_set_variable(s, "PBX3_COS_DENY", "1");
-    agi_exec(s, "Playtones", "congestion");
-    agi_exec(s, "Hangup", "");
-    return 1;
+    return pbx3_cos_reject(s);
 }
 
 void OutVoip(agi_session_t *s, char *key)
@@ -1842,11 +1966,11 @@ void OutVoip(agi_session_t *s, char *key)
         strlcpy(number, s->call->extension, sizeof(number));
         if (strcmp(preSel, ""))
         {
-            strlcpy(number, StripPreselect(preSel, number), sizeof(number));
+            StripPreselect(preSel, number);
         }
     }
 
-    if (pbx3_cos_deny(s, number, s->call->extension))
+    if (pbx3_cos_deny(s, number, s->call->extension, key, technology, peername, preSel))
     {
         return;
     }
@@ -2818,15 +2942,12 @@ char *StripPreselect(char *preSel, char *number)
 
     DebugFunctionTrace(__FUNCTION__);
 
-    int i;
+    size_t plen = strlen(preSel);
 
     // if the number has a preselect then remove it
-    if (!strncmp(number, preSel, strlen(preSel)))
+    if (plen > 0 && !strncmp(number, preSel, plen))
     {
-        for (i = 0; i < (int)strlen(number); i++)
-        {
-            number[i] = number[i + strlen(preSel)];
-        }
+        memmove(number, number + plen, strlen(number + plen) + 1);
     }
     return number;
 }

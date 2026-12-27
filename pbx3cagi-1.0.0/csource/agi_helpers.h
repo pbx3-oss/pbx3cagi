@@ -48,4 +48,11 @@ int cos_token_match(const char *e164, const char *token, const char *home_cc);
 /** Walk space-separated tokens; 1 if any denies e164. */
 int cos_dialplan_denies(const char *e164, const char *dialplan, const char *home_cc);
 
+int cos_is_e164(const char *number);
+int cos_derive_e164(char *out, size_t outsz, const char *number, const char *home_cc);
+int cos_is_service_code(const char *number);
+/* list: whitespace-separated exact mappings (5551234=+4419245551234) and service codes (101).
+ * Returns 1 = mapping, 2 = service code, 0 = none. */
+int cos_lookup_mapping(const char *list, const char *number, char *out, size_t outsz);
+
 #endif /* AGI_HELPERS_H */
