@@ -1190,6 +1190,12 @@ void OutRoute(agi_session_t *s)
                 OutVoip(s, path[last]);
             }
         }
+
+        agi_get_variable(s, "PBX3_COS_DENY");
+        if (!strcmp(s->res->data, "1"))
+        {
+            return;
+        }
     
         agi_get_variable(s, "DIALSTATUS"); // DIALSTATUS is the status of the call - answered, busy, cancelled
         if (!strcmp(s->res->data, "ANSWER"))
@@ -1267,6 +1273,11 @@ void OutTrunk(agi_session_t *s, char *key)
         if (!strcmp(s->res->data, "1"))
         {
             return; /* already Busy + log from concur check */
+        }
+        agi_get_variable(s, "PBX3_COS_DENY");
+        if (!strcmp(s->res->data, "1"))
+        {
+            return;
         }
         agi_get_variable(s, "DIALSTATUS"); // DIALSTATUS is the status of the call - answered, busy, cancelled
         if (!strcmp(s->res->data, "ANSWER"))
@@ -1588,6 +1599,201 @@ void PrefixDial(agi_session_t *s)
     prefixdial_deny(s);
 }
 
+typedef struct {
+    const char *e164;
+    const char *home_cc;
+    int denied;
+} cos_deny_row_t;
+
+static int cos_row_deny(void *v)
+{
+    cos_deny_row_t *c = (cos_deny_row_t *)v;
+
+    if (cos_dialplan_denies(c->e164, rescols[0], c->home_cc))
+    {
+        c->denied = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int cos_token_in_list(const char *list, const char *token)
+{
+    const char *p;
+    size_t n;
+
+    if (list == NULL || token == NULL || token[0] == '\0')
+    {
+        return 0;
+    }
+    n = strlen(token);
+    p = list;
+    while (*p != '\0')
+    {
+        while (*p == ' ' || *p == '\t')
+        {
+            p++;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        if (strncmp(p, token, n) == 0 && (p[n] == '\0' || p[n] == ' ' || p[n] == '\t'))
+        {
+            return 1;
+        }
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+        {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static void cos_endpoint_from_channel(const char *channel, char *out, size_t outsz)
+{
+    const char *p;
+    size_t n;
+
+    out[0] = '\0';
+    if (channel == NULL || strncasecmp(channel, "PJSIP/", 6) != 0)
+    {
+        return;
+    }
+    p = channel + 6;
+    n = 0;
+    while (p[n] != '\0' && p[n] != '-' && p[n] != '@' && p[n] != ';' && n + 1 < outsz)
+    {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+static int cos_lookup_phone_profile(agi_session_t *s, const char *id, char *profile, size_t psz)
+{
+    char pkey[MAX_EXT_LEN] = {'\0'};
+    char found_profile[MAX_EXT_LEN] = {'\0'};
+
+    profile[0] = '\0';
+    if (id == NULL || id[0] == '\0')
+    {
+        return 0;
+    }
+    sqlQueryBind2(
+        "SELECT pkey, cos_profile FROM ipphone WHERE cluster=? AND pkey=?",
+        s->call->myCluster, id);
+    strlcpy(pkey, rescols[0], sizeof(pkey));
+    strlcpy(found_profile, rescols[1], sizeof(found_profile));
+    if (pkey[0] == '\0')
+    {
+        sqlQueryBind2(
+            "SELECT pkey, cos_profile FROM ipphone WHERE cluster=? AND shortuid=?",
+            s->call->myCluster, id);
+        strlcpy(pkey, rescols[0], sizeof(pkey));
+        strlcpy(found_profile, rescols[1], sizeof(found_profile));
+    }
+    if (pkey[0] == '\0')
+    {
+        return 0;
+    }
+    strlcpy(profile, found_profile, psz);
+    return 1;
+}
+
+/**
+ * CoS deny after Mangle. Returns 1 if the call was congested/hung up.
+ */
+static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit)
+{
+    char cosstart[8] = {'\0'};
+    char emergency[128] = {'\0'};
+    char endpoint[MAX_EXT_LEN] = {'\0'};
+    char profile[MAX_EXT_LEN] = {'\0'};
+    char state[16] = {'\0'};
+    char home_cc[8] = {'\0'};
+    int found_phone;
+    int closed;
+    const char *sql;
+    cos_deny_row_t row;
+
+    strlcpy(cosstart, sqlQueryBind1("SELECT cosstart FROM globals WHERE pkey=?", "global"),
+            sizeof(cosstart));
+    if (!strcasecmp(cosstart, "OFF"))
+    {
+        return 0;
+    }
+
+    strlcpy(emergency, sqlQueryBind1("SELECT emergency FROM globals WHERE pkey=?", "global"),
+            sizeof(emergency));
+    if (habit != NULL && cos_token_in_list(emergency, habit))
+    {
+        return 0;
+    }
+
+    if (e164 == NULL || e164[0] == '\0')
+    {
+        return 0;
+    }
+
+    cos_endpoint_from_channel(s->call->channel, endpoint, sizeof(endpoint));
+    found_phone = cos_lookup_phone_profile(s, endpoint, profile, sizeof(profile));
+    if (!found_phone)
+    {
+        found_phone = cos_lookup_phone_profile(s, s->call->callerid, profile, sizeof(profile));
+    }
+    if (!found_phone && s->call->rdnis_is_set)
+    {
+        found_phone = cos_lookup_phone_profile(s, s->call->rdnis, profile, sizeof(profile));
+    }
+    (void)found_phone;
+
+    if (profile[0] == '\0')
+    {
+        sqlQueryBind1(
+            "SELECT pkey FROM cos_profile WHERE cluster=? AND upper(trim(coalesce(is_default,'NO')))='YES' LIMIT 1",
+            s->call->myCluster);
+        strlcpy(profile, rescols[0], sizeof(profile));
+    }
+
+    strlcpy(state, DBGet(s, s->call->myCluster, "STATE"), sizeof(state));
+    closed = !strcmp(state, "CLOSED");
+
+    strlcpy(home_cc, g_cluster_cfg.countrycode[0] != '\0' ? g_cluster_cfg.countrycode : "44",
+            sizeof(home_cc));
+
+    row.e164 = e164;
+    row.home_cc = home_cc;
+    row.denied = 0;
+
+    if (closed)
+    {
+        sql = "SELECT dialplan FROM cos WHERE cluster=? AND upper(trim(coalesce(active,'YES')))='YES' "
+              "AND (upper(trim(coalesce(orideclosed,'')))='YES' OR pkey IN ("
+              "SELECT cos_pkey FROM cos_profile_closed WHERE cluster=? AND profile_pkey=?))";
+    }
+    else
+    {
+        sql = "SELECT dialplan FROM cos WHERE cluster=? AND upper(trim(coalesce(active,'YES')))='YES' "
+              "AND (upper(trim(coalesce(orideopen,'')))='YES' OR pkey IN ("
+              "SELECT cos_pkey FROM cos_profile_open WHERE cluster=? AND profile_pkey=?))";
+    }
+    sqlQueryBindEach(sql, s->call->myCluster, s->call->myCluster, profile, 3, cos_row_deny, &row);
+
+    if (!row.denied)
+    {
+        return 0;
+    }
+
+    snprintf(vmsg, sizeof(vmsg), "CoS deny e164=%s habit=%s profile=%s closed=%d",
+             e164, habit ? habit : "", profile, closed);
+    DebugFunctionMsg(__FUNCTION__, vmsg);
+    agi_set_variable(s, "PBX3_COS_DENY", "1");
+    agi_exec(s, "Playtones", "congestion");
+    agi_exec(s, "Hangup", "");
+    return 1;
+}
+
 void OutVoip(agi_session_t *s, char *key)
 {
 
@@ -1638,6 +1844,11 @@ void OutVoip(agi_session_t *s, char *key)
         {
             strlcpy(number, StripPreselect(preSel, number), sizeof(number));
         }
+    }
+
+    if (pbx3_cos_deny(s, number, s->call->extension))
+    {
+        return;
     }
 
     if (!strcmp(technology, "IAX2"))
@@ -3421,6 +3632,11 @@ void OutQmt(agi_session_t *s)
     //
     strlcpy(s->call->extension, PARM_KEY, sizeof(s->call->extension));
     OutVoip(s, PARM_PM1);
+    agi_get_variable(s, "PBX3_COS_DENY");
+    if (!strcmp(s->res->data, "1"))
+    {
+        return;
+    }
     if (atoi(s->res->result))
     {
         strcpy(whohungup, "COMPLETEAGENT");

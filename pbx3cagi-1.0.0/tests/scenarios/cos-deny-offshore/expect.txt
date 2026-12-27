@@ -1,0 +1,5 @@
+must EXEC Playtones congestion
+must EXEC Hangup
+must SET VARIABLE PBX3_COS_DENY
+must-not EXEC Dial
+exit 0

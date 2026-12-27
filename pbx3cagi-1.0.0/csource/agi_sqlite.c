@@ -72,6 +72,7 @@ static void cluster_cfg_apply_defaults(cluster_cfg_t *cfg)
     cfg->sched_mode[0] = '\0';
     cfg->holiday_force_dest[0] = '\0';
     cfg->shortuid[0] = '\0';
+    strlcpy(cfg->countrycode, "44", sizeof(cfg->countrycode));
 }
 
 static void instance_concur_apply_defaults(instance_concur_cfg_t *cfg)
@@ -360,6 +361,28 @@ int load_cluster_cfg(const char *cluster_pkey, cluster_cfg_t *cfg)
 
     cfg->loaded = 1;
     sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    /* Separate so older fixtures without countrycode still load cluster cfg. */
+    {
+        sqlite3_stmt *ccstmt = NULL;
+        char ccq[256];
+        snprintf(ccq, sizeof(ccq),
+                 "SELECT countrycode FROM cluster WHERE pkey='%s' OR shortuid='%s'",
+                 esc, esc);
+        if (sqlite3_prepare_v2(handle, ccq, -1, &ccstmt, NULL) == SQLITE_OK)
+        {
+            if (sqlite3_step(ccstmt) == SQLITE_ROW)
+            {
+                const unsigned char *t = sqlite3_column_text(ccstmt, 0);
+                if (t != NULL && t[0] != '\0')
+                {
+                    strlcpy(cfg->countrycode, (const char *)t, sizeof(cfg->countrycode));
+                }
+            }
+            sqlite3_finalize(ccstmt);
+        }
+    }
     return 0;
 }
 
@@ -532,5 +555,85 @@ char *sqlQueryBind1(const char *sql, const char *arg1)
 char *sqlQueryBind2(const char *sql, const char *arg1, const char *arg2)
 {
     return sqlQueryBindInternal(sql, arg1, arg2, 2);
+}
+
+int sqlQueryBindEach(const char *sql, const char *arg1, const char *arg2, const char *arg3,
+                     int nargs, sql_row_cb cb, void *ctx)
+{
+    int retval, i, rows;
+    sqlite3 *handle;
+    sqlite3_stmt *stmt = NULL;
+    const char *args[3];
+
+    DebugFunctionTrace(__FUNCTION__);
+
+    handle = sqlGetSharedHandle();
+    if (handle == NULL)
+    {
+        return -1;
+    }
+
+    for (i = 0; i < 3; i++)
+    {
+        retval = sqlite3_prepare_v2(handle, sql, -1, &stmt, 0);
+        if (retval == SQLITE_OK)
+        {
+            break;
+        }
+        if (retval == SQLITE_LOCKED || retval == SQLITE_BUSY)
+        {
+            DebugFunctionMsg(__FUNCTION__, "Database LOCK! retry in .5s");
+            AGITool_exec(&agi, &res, "Wait", "0.5");
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (retval != SQLITE_OK)
+    {
+        snprintf(vmsg, sizeof(vmsg), "Prepared SQL failed, retval=%i, sql=%s", retval, sql);
+        DebugFunctionMsg(__FUNCTION__, vmsg);
+        return -1;
+    }
+
+    args[0] = arg1;
+    args[1] = arg2;
+    args[2] = arg3;
+    for (i = 0; i < nargs && i < 3; i++)
+    {
+        retval = sqlite3_bind_text(stmt, i + 1, args[i] ? args[i] : "", -1, SQLITE_TRANSIENT);
+        if (retval != SQLITE_OK)
+        {
+            snprintf(vmsg, sizeof(vmsg), "Bind #%i failed, retval=%i, sql=%s", i + 1, retval, sql);
+            DebugFunctionMsg(__FUNCTION__, vmsg);
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+    }
+
+    rows = 0;
+    while ((retval = sqlite3_step(stmt)) == SQLITE_ROW)
+    {
+        int cols = sqlite3_column_count(stmt);
+        if (cols > MAX_SQL_COLS)
+        {
+            cols = MAX_SQL_COLS;
+        }
+        for (i = 0; i < cols; i++)
+        {
+            const unsigned char *t = sqlite3_column_text(stmt, i);
+            strlcpy(rescols[i], t ? (const char *)t : "", sizeof(rescols[i]));
+        }
+        rows++;
+        if (cb != NULL && cb(ctx) != 0)
+        {
+            break;
+        }
+    }
+
+    sqlite3_finalize(stmt);
+    return rows;
 }
 

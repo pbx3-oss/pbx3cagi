@@ -37,4 +37,15 @@ void mangle_number(char *out, size_t outsz, const char *operand_in,
  */
 int is_insecure_feature_pass(const char *password_plain);
 
+/**
+ * CoS prefix match on +E.164.
+ * token "INTL" denies when e164 is +CC… and CC != home_cc.
+ * Other tokens are prefixes (typically + and digits).
+ * Returns 1 on match.
+ */
+int cos_token_match(const char *e164, const char *token, const char *home_cc);
+
+/** Walk space-separated tokens; 1 if any denies e164. */
+int cos_dialplan_denies(const char *e164, const char *dialplan, const char *home_cc);
+
 #endif /* AGI_HELPERS_H */

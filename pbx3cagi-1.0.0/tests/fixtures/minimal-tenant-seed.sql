@@ -11,7 +11,9 @@ CREATE TABLE IF NOT EXISTS globals (
     "fqdn" TEXT,
     "domain" TEXT,
     "maxin" INTEGER,
-    "maxout" INTEGER
+    "maxout" INTEGER,
+    "cosstart" TEXT DEFAULT 'ON',
+    "emergency" TEXT DEFAULT '999 112 911'
 );
 
 CREATE TABLE IF NOT EXISTS cluster (
@@ -52,7 +54,8 @@ CREATE TABLE IF NOT EXISTS cluster (
     "voip_max" INTEGER DEFAULT 30,
     "cname" TEXT,
     "fqdn" TEXT,
-    "domain" TEXT DEFAULT ''
+    "domain" TEXT DEFAULT '',
+    "countrycode" TEXT DEFAULT '44'
 );
 
 CREATE TABLE IF NOT EXISTS trunks (
@@ -95,7 +98,36 @@ CREATE TABLE IF NOT EXISTS ipphone (
     "extalert" TEXT DEFAULT '',
     "technology" TEXT DEFAULT 'SIP',
     "transport" TEXT DEFAULT 'udp',
+    "cos_profile" TEXT,
     UNIQUE("cluster", "pkey")
+);
+
+CREATE TABLE IF NOT EXISTS cos (
+    "pkey" TEXT NOT NULL,
+    "cluster" TEXT,
+    "dialplan" TEXT,
+    "active" TEXT DEFAULT 'YES',
+    "orideopen" TEXT DEFAULT 'NO',
+    "orideclosed" TEXT DEFAULT 'NO'
+);
+
+CREATE TABLE IF NOT EXISTS cos_profile (
+    "pkey" TEXT NOT NULL,
+    "cluster" TEXT,
+    "is_default" TEXT DEFAULT 'NO',
+    "active" TEXT DEFAULT 'YES'
+);
+
+CREATE TABLE IF NOT EXISTS cos_profile_open (
+    "cluster" TEXT,
+    "profile_pkey" TEXT,
+    "cos_pkey" TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cos_profile_closed (
+    "cluster" TEXT,
+    "profile_pkey" TEXT,
+    "cos_pkey" TEXT
 );
 
 CREATE TABLE IF NOT EXISTS route_profile (
@@ -150,6 +182,10 @@ CREATE TABLE IF NOT EXISTS inroutes (
 DELETE FROM inroutes;
 DELETE FROM route_profile_line;
 DELETE FROM route_profile;
+DELETE FROM cos_profile_closed;
+DELETE FROM cos_profile_open;
+DELETE FROM cos_profile;
+DELETE FROM cos;
 DELETE FROM ipphone;
 DELETE FROM dialalias;
 DELETE FROM clid_block;
@@ -157,8 +193,8 @@ DELETE FROM trunks;
 DELETE FROM cluster;
 DELETE FROM globals;
 
-INSERT INTO globals (id, shortuid, pkey, sitename, fqdn, domain, maxin, maxout) VALUES
-    ('test00000000000000000000001', 'testgl01', 'global', 'Demo Test PBX', 'test.pbx3.local', 'pbx3.local', NULL, NULL);
+INSERT INTO globals (id, shortuid, pkey, sitename, fqdn, domain, maxin, maxout, cosstart, emergency) VALUES
+    ('test00000000000000000000001', 'testgl01', 'global', 'Demo Test PBX', 'test.pbx3.local', 'pbx3.local', NULL, NULL, 'ON', '999 112 911');
 
 INSERT INTO cluster (
     id, shortuid, pkey, cname, fqdn, domain, play_transfer, voice_instr, callrecord_1, usemohcustom,
@@ -173,10 +209,13 @@ INSERT INTO dialalias (id, shortuid, pkey, active, cluster, target_fqdn, cname, 
     ('fix00000000000000000000011', 'tda0002', '82', 'NO', 'testtn01', 'sister.pbx3.local', 'Inactive', 'inactive prefix');
 
 INSERT INTO ipphone (
-    id, shortuid, pkey, cluster, desc, cname, description, dvrvmail, devicerec, technology, callerid
+    id, shortuid, pkey, cluster, desc, cname, description, dvrvmail, devicerec, technology, callerid, cos_profile
 ) VALUES
-    ('fix00000000000000000000003', 'testex01', '1101', 'testtn01', 'Ext 1101', 'Ext 1101', 'Extension 1101', '1101', 'default', 'SIP', '1101'),
-    ('fix00000000000000000000004', 'testex02', '1102', 'testtn01', 'Ext 1102', 'Ext 1102', 'Extension 1102', '1102', 'default', 'SIP', '1102');
+    ('fix00000000000000000000003', 'testex01', '1101', 'testtn01', 'Ext 1101', 'Ext 1101', 'Extension 1101', '1101', 'default', 'SIP', '1101', 'unrest01'),
+    ('fix00000000000000000000004', 'testex02', '1102', 'testtn01', 'Ext 1102', 'Ext 1102', 'Extension 1102', '1102', 'default', 'SIP', '1102', 'unrest01');
+
+INSERT INTO cos_profile (pkey, cluster, is_default, active) VALUES
+    ('unrest01', 'testtn01', 'YES', 'YES');
 
 -- Day-parts lab DID pair: dual-read open/close columns + profile with lunch
 INSERT INTO route_profile (id, shortuid, pkey, cluster, name, default_mode) VALUES
