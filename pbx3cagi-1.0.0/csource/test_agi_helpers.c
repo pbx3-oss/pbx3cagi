@@ -69,5 +69,20 @@ int main(void)
     expect_true("secure custom", !is_insecure_feature_pass("9911"));
     expect_true("secure long", !is_insecure_feature_pass("123456"));
 
+    expect_true("cos prefix +4470", cos_token_match("+44701234567", "+4470", "44"));
+    expect_true("cos prefix miss mobile", !cos_token_match("+44771234567", "+4470", "44"));
+    expect_true("cos +1264 offshore", cos_token_match("+12645551212", "+1264", "44"));
+    expect_true("INTL UK home +33", cos_token_match("+33123456789", "INTL", "44"));
+    expect_true("INTL UK home +44 not intl", !cos_token_match("+441924910444", "INTL", "44"));
+    expect_true("INTL US home +1264 not intl", !cos_token_match("+12645551212", "INTL", "1"));
+    expect_true("INTL US home +44", cos_token_match("+44701234567", "INTL", "1"));
+    expect_true("INTL needs plus", !cos_token_match("0044", "INTL", "44"));
+    expect_true("pack denies offshore",
+                cos_dialplan_denies("+12645551212", "+1264 +252 +4470", "44"));
+    expect_true("pack allows UK geo",
+                !cos_dialplan_denies("+441924910444", "+1264 +252 +4470 INTL", "44"));
+    expect_true("pack INTL denies FR",
+                cos_dialplan_denies("+33123456789", "+4470 INTL", "44"));
+
     return failures ? 1 : 0;
 }

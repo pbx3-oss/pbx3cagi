@@ -1,0 +1,4 @@
+must EXEC Dial PJSIP/+441924910444@Egress
+must-not EXEC Hangup
+must-not SET VARIABLE PBX3_COS_DENY
+exit 0

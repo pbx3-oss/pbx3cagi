@@ -94,10 +94,13 @@ Scenarios use **`astdb.json`** per scenario (`family/key` → value). See `fixtu
 | `record-queue-inbound-did` | Queue AGI no-args + DID `agi_dnid` + queue pkey `agi_extension` + tenant None + queue Inbound | MixMonitor; filename `{calledid}` stays the DID |
 | `record-queue-none` | Queue AGI no-args + tenant Both + queue None | no MixMonitor |
 | `record-queue-default` | Queue AGI no-args + tenant Inbound + queue default | MixMonitor |
+| `cos-deny-offshore` | OutTrunk + `001264…` + Tenant-wide `+1264` | congestion + Hangup; no Dial |
+| `cos-allow-uk-geo` | OutTrunk + UK geo + same pack | Dial; no CoS deny |
+| `cos-deny-intl-closed` | OutTrunk + `0033…` + After-hours `INTL` | congestion + Hangup |
 
 Optional per-scenario: **`variables.json`** (GET VARIABLE replies), **`env.json`** (process env), **`seed_patch.sql`**.
 
-**Unit helpers:** from `csource/`, `make test-unit` (GetExt / Mangle / insecure feature-pass).
+**Unit helpers:** from `csource/`, `make test-unit` (GetExt / Mangle / insecure feature-pass / CoS `+` prefix + `INTL`).
 
 ## Layout
 

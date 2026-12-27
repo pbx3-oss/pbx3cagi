@@ -89,6 +89,7 @@ typedef struct cluster_cfg {
     char holiday_force_dest[32];   /* optional redesign field; may mirror routeoverride */
     char fqdn[128]; /* tenant SIP domain (cluster.fqdn / cname) for RURI */
     char shortuid[MAX_CLUSTER_LEN]; /* cluster.shortuid for GROUP keys + logs */
+    char countrycode[8];            /* cluster.countrycode for CoS INTL */
 } cluster_cfg_t;
 
 /* Instance globals concurrency caps (same SQLite as cluster; pkey=global). */

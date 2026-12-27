@@ -126,3 +126,55 @@ int is_insecure_feature_pass(const char *password_plain)
     }
     return 0;
 }
+
+int cos_token_match(const char *e164, const char *token, const char *home_cc)
+{
+    size_t n;
+
+    if (e164 == NULL || token == NULL || token[0] == '\0') {
+        return 0;
+    }
+    if (!strcmp(token, "INTL")) {
+        if (e164[0] != '+' || home_cc == NULL || home_cc[0] == '\0') {
+            return 0;
+        }
+        n = strlen(home_cc);
+        return strncmp(e164 + 1, home_cc, n) != 0;
+    }
+    n = strlen(token);
+    return strncmp(e164, token, n) == 0;
+}
+
+int cos_dialplan_denies(const char *e164, const char *dialplan, const char *home_cc)
+{
+    char local[1024];
+    const char *p;
+    char tok[64];
+    size_t n;
+
+    if (e164 == NULL || dialplan == NULL || dialplan[0] == '\0') {
+        return 0;
+    }
+    strlcpy(local, dialplan, sizeof(local));
+    p = local;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        n = 0;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && n + 1 < sizeof(tok)) {
+            tok[n++] = *p++;
+        }
+        tok[n] = '\0';
+        while (*p != '\0' && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        if (cos_token_match(e164, tok, home_cc)) {
+            return 1;
+        }
+    }
+    return 0;
+}
