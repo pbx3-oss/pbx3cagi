@@ -1,0 +1,6 @@
+must-not CALLERID(number)=+35315550199
+must CALLERID(number)=+441924918076
+must-not CALLERID(RDNIS)=+35315550199
+must-not CALLERID(pres)=prohib
+must EXEC Dial PJSIP/+442079460900@SoloTrunk
+exit 0

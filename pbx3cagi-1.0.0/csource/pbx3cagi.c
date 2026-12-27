@@ -177,6 +177,9 @@ static const agi_cmd_entry_t agi_cmd_table[] = {
     { 8, "PostDial", PostDial },
     { 9, "PrefixDial", cmd_PrefixDial },
     { 10, "InNormalize", InNormalize },
+    { 11, "E164Dial", E164Dial },
+    { 12, "LocalDial", LocalDial },
+    { 13, "EmergencyDial", EmergencyDial },
     { 18, NULL, CFVMailSet },
     { 19, NULL, CFVMailSet },
     { 20, NULL, CFVMailToggle },
@@ -227,6 +230,11 @@ static void agi_cmd_dispatch(agi_session_t *s, int case_num)
  * Phase 2.3 — AGI env + dialplan argv → call/tenant context.
  * Cluster from extensions.conf (PARM_CLST); writes *ctx (callers pass &g_call).
  */
+static int country_enabled(void);
+static int country_is_emergency(const char *number);
+static void country_get_var(agi_session_t *s, char *name, char *out, size_t outsz);
+static int cos_token_in_list(const char *list, const char *token);
+
 void agi_init_call_context(agi_session_t *s, int argc, char **argv)
 {
     agi_call_ctx_t *ctx = s->call;
@@ -297,6 +305,13 @@ void agi_init_call_context(agi_session_t *s, int argc, char **argv)
     load_cluster_cfg(ctx->myCluster, &g_cluster_cfg);
     load_instance_concur_cfg(&g_instance_concur);
     abstimeint = g_cluster_cfg.abstimeout_sec;
+    if (country_enabled()) {
+        char inbound[16];
+        country_get_var(s, "PBX3_INBOUND", inbound, sizeof(inbound));
+        if (!strcmp(inbound, "1")) {
+            ctx->caller_is_local = FALSE;
+        }
+    }
 }
 
 int main(int argc, char **argv)
@@ -1053,10 +1068,648 @@ void ChanSpy(agi_session_t *s)
 }
 
 
+/* ---- Country-aware ordinary calls ---- */
+
+static int country_enabled(void)
+{
+    return g_cluster_cfg.loaded && g_cluster_cfg.serving_country[0] != '\0';
+}
+
+static void country_get_var(agi_session_t *s, char *name, char *out, size_t outsz)
+{
+    agi_get_variable(s, name);
+    strlcpy(out, s->res->data, outsz);
+    if (!strcmp(out, "(null)")) out[0] = '\0';
+}
+
+static int country_digits(const char *s)
+{
+    if (s == NULL || *s == '\0') return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return 0;
+    }
+    return 1;
+}
+
+static void country_prefixes(char *idd, size_t iddsz, char *national, size_t natsz)
+{
+    const char *p = g_cluster_cfg.serving_country_prefixes;
+    const char *sep = strchr(p, ':');
+    strlcpy(idd, !strcmp(g_cluster_cfg.countrycode, "1") ? "011" : "00", iddsz);
+    strlcpy(national, !strcmp(g_cluster_cfg.countrycode, "1") ? "1" : "0", natsz);
+    if (sep != NULL && (size_t)(sep - p) < iddsz && sep != p) {
+        memcpy(idd, p, (size_t)(sep - p));
+        idd[sep - p] = '\0';
+        strlcpy(national, sep + 1, natsz);
+    }
+}
+
+/* Match an Asterisk dialplan pattern. */
+static int country_pattern_match(const char *pattern, const char *number)
+{
+    const char *p = pattern;
+    const char *n = number;
+    if (*p != '_') return !strcmp(p, n);
+    p++;
+    while (*p) {
+        if (*p == '.') return *n != '\0';
+        if (*p == '!') return 1;
+        if (*n == '\0') return 0;
+        if (*p == '[') {
+            int matched = 0;
+            p++;
+            while (*p && *p != ']') {
+                if (p[1] == '-' && p[2] && p[2] != ']') {
+                    if (*n >= p[0] && *n <= p[2]) matched = 1;
+                    p += 3;
+                } else {
+                    if (*n == *p) matched = 1;
+                    p++;
+                }
+            }
+            if (*p != ']' || !matched) return 0;
+            p++;
+        } else {
+            int ok;
+            if (*p == 'X' || *p == 'x') ok = *n >= '0' && *n <= '9';
+            else if (*p == 'Z' || *p == 'z') ok = *n >= '1' && *n <= '9';
+            else if (*p == 'N' || *p == 'n') ok = *n >= '2' && *n <= '9';
+            else ok = *p == *n;
+            if (!ok) return 0;
+            p++;
+        }
+        n++;
+    }
+    return *n == '\0';
+}
+
+static int country_derive(char *out, size_t outsz, const char *number)
+{
+    char clean[MAX_EXT_LEN];
+    size_t j = 0;
+    const char *p;
+    out[0] = '\0';
+    if (number == NULL || number[0] == '\0') return 0;
+    for (p = number; *p; p++) {
+        if ((*p >= '0' && *p <= '9') || (*p == '+' && p == number)) {
+            if (j + 1 >= sizeof(clean)) return 0;
+            clean[j++] = *p;
+        } else if (*p == ' ' || *p == '-' || *p == '(' || *p == ')' || *p == '.') {
+            continue;
+        } else {
+            return 0;
+        }
+    }
+    clean[j] = '\0';
+    if (clean[0] == '+') {
+        if (!cos_is_e164(clean) || strlen(clean) >= outsz) return 0;
+        strlcpy(out, clean, outsz);
+        return 1;
+    }
+    /* Preserve short service numbers and extensions. */
+    if (j <= 6) return 0;
+    if (!strcmp(g_cluster_cfg.serving_country, "CUSTOM"))
+        return cos_derive_e164_custom(out, outsz, clean, g_cluster_cfg.countrycode,
+                                      g_cluster_cfg.serving_country_prefixes);
+    return cos_derive_e164(out, outsz, clean, g_cluster_cfg.countrycode);
+}
+
+static int country_local_expand(char *out, size_t outsz, const char *number)
+{
+    char area[32], plan[64], expanded[MAX_EXT_LEN], derived[MAX_EXT_LEN];
+    char idd[8], national[8];
+    int n;
+
+    out[0] = '\0';
+    if (!country_enabled() || !country_digits(number)) return 0;
+    if (strcmp(sqlQueryBind1("SELECT name FROM pragma_table_info('cluster') WHERE name=?", "localarea"),
+               "localarea"))
+        return 0;
+    sqlQueryBind1("SELECT localarea,localdplan FROM cluster WHERE shortuid=?", g_cluster_cfg.shortuid);
+    strlcpy(area, rescols[0], sizeof(area));
+    strlcpy(plan, rescols[1], sizeof(plan));
+    if (!country_digits(area) || plan[0] == '\0' || !country_pattern_match(plan, number)) return 0;
+
+    n = snprintf(expanded, sizeof(expanded), "%s%s", area, number);
+    if (n < 0 || (size_t)n >= sizeof(expanded)) return 0;
+    country_prefixes(idd, sizeof(idd), national, sizeof(national));
+
+    if (country_derive(derived, sizeof(derived), expanded)) {
+        strlcpy(out, derived, outsz);
+        return 1;
+    }
+    /* The area code may be stored without the national prefix, e.g. 1924. */
+    if (national[0] != '\0' && strncmp(area, national, strlen(national)) != 0) {
+        char full[MAX_EXT_LEN];
+        n = snprintf(full, sizeof(full), "%s%s", national, expanded);
+        if (n >= 0 && (size_t)n < sizeof(full) && country_derive(derived, sizeof(derived), full)) {
+            strlcpy(out, derived, outsz);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    char candidates[4][MAX_EXT_LEN];
+    int count;
+    int best_candidate;
+    int best_score;
+    char route[128];
+} country_route_t;
+
+static int country_route_row(void *v)
+{
+    country_route_t *r = (country_route_t *)v;
+    char route[128], plans[MAX_SQL_CLEN];
+    char *tok;
+    int i;
+    strlcpy(route, rescols[0], sizeof(route));
+    strlcpy(plans, rescols[1], sizeof(plans));
+    for (tok = strtok(plans, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
+        for (i = 0; i < r->count; i++) {
+            if (country_pattern_match(tok, r->candidates[i])) {
+                int score = 0;
+                const char *p;
+                for (p = tok + (tok[0] == '_' ? 1 : 0); *p >= '0' && *p <= '9'; p++) score++;
+                if (tok[0] != '_') score = 100;
+                if (r->best_candidate < 0 || i < r->best_candidate ||
+                    (i == r->best_candidate && score > r->best_score)) {
+                    r->best_candidate = i;
+                    r->best_score = score;
+                    strlcpy(r->route, route, sizeof(r->route));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void country_resolve_owner(agi_session_t *s);
+static char country_original_dialed[MAX_EXT_LEN];
+
+/* Convert +E.164 into the tenant's dialing form and use the same outbound route. */
+void E164Dial(agi_session_t *s)
+{
+    country_route_t r;
+    char idd[8], national[8];
+    const char *number = s->call->extension;
+    const char *cc = g_cluster_cfg.countrycode;
+    size_t cclen;
+
+    memset(&r, 0, sizeof(r));
+    r.best_candidate = -1;
+    if (!country_enabled() || !cos_is_e164(number)) {
+        agi_exec(s, "Congestion", "");
+        return;
+    }
+    if (!country_original_dialed[0])
+        strlcpy(country_original_dialed, number, sizeof(country_original_dialed));
+    country_resolve_owner(s);
+    cclen = strlen(cc);
+    country_prefixes(idd, sizeof(idd), national, sizeof(national));
+
+    if (cclen > 0 && !strncmp(number + 1, cc, cclen)) {
+        const char *rest = number + 1 + cclen;
+        snprintf(r.candidates[r.count++], MAX_EXT_LEN, "%s%s", national, rest);
+        if (!strcmp(cc, "1"))
+            snprintf(r.candidates[r.count++], MAX_EXT_LEN, "%s", rest);
+    }
+    snprintf(r.candidates[r.count++], MAX_EXT_LEN, "%s%s", idd, number + 1);
+    strlcpy(r.candidates[r.count++], number, MAX_EXT_LEN);
+
+    sqlQueryBindEach(
+        "SELECT pkey,dialplan FROM route WHERE (cluster=? OR cluster=?) AND active='YES' ORDER BY pkey",
+        g_cluster_cfg.shortuid, s->call->myCluster, NULL, 2, country_route_row, &r);
+
+    if (r.best_candidate < 0 || g_parms.argc < 3) {
+        snprintf(vmsg, sizeof(vmsg), "No outbound route for %.40s tenant=%.40s", number, s->call->myCluster);
+        DebugFunctionMsg(__FUNCTION__, vmsg);
+        agi_exec(s, "Congestion", "");
+        return;
+    }
+    strlcpy(s->call->extension, r.candidates[r.best_candidate], sizeof(s->call->extension));
+    PARM_KEY = r.route;
+    OutRoute(s);
+}
+
+void LocalDial(agi_session_t *s)
+{
+    char expanded[MAX_EXT_LEN] = {'\0'};
+    char area[32] = {'\0'};
+
+    strlcpy(country_original_dialed, s->call->extension, sizeof(country_original_dialed));
+    country_resolve_owner(s);
+    if (country_is_emergency(s->call->extension)) {
+        EmergencyDial(s);
+        return;
+    }
+    if (country_local_expand(expanded, sizeof(expanded), s->call->extension)) {
+        strlcpy(s->call->extension, expanded, sizeof(s->call->extension));
+        E164Dial(s);
+        return;
+    }
+    strlcpy(area, sqlQueryBind1("SELECT localarea FROM cluster WHERE shortuid=?", g_cluster_cfg.shortuid),
+            sizeof(area));
+    snprintf(expanded, sizeof(expanded), "%.20s%.40s", area, s->call->extension);
+    agi_set_priority(s, 1);
+    agi_set_extension(s, expanded);
+    agi_set_context(s, g_cluster_cfg.shortuid);
+}
+
+static int country_owner_resolved = 0;
+static int country_forwarded = 0;
+static char country_owner_phone[MAX_EXT_LEN] = {'\0'};
+static char country_original_dialed[MAX_EXT_LEN] = {'\0'};
+
+static void country_transfers(agi_session_t *s, char *blind, size_t bsz, char *attended, size_t asz)
+{
+    country_get_var(s, "BLINDTRANSFER", blind, bsz);
+    country_get_var(s, "ATTENDEDTRANSFER", attended, asz);
+}
+
+static void country_mark_forward(agi_session_t *s, const char *extension)
+{
+    char blind[128], attended[128], signature[260];
+    if (!country_enabled()) return;
+    country_transfers(s, blind, sizeof(blind), attended, sizeof(attended));
+    snprintf(signature, sizeof(signature), "%s|%s", blind, attended);
+    agi_set_variable(s, "__PBX3_FWD_TENANT", g_cluster_cfg.shortuid);
+    agi_set_variable(s, "__PBX3_FWD_EXT", (char *)(extension ? extension : ""));
+    agi_set_variable(s, "__PBX3_FWD_XFER", signature);
+}
+
+/* Find a phone belonging to the current tenant by extension or endpoint id. */
+static int country_find_phone(const char *id, char *shortuid, size_t shortsz, char *clid, size_t clidsz)
+{
+    if (id == NULL || id[0] == '\0') return 0;
+    sqlQueryBind2(
+        "SELECT shortuid,callerid FROM ipphone WHERE (cluster=?1 OR cluster=(SELECT pkey FROM cluster WHERE shortuid=?1)) "
+        "AND (shortuid=?2 OR pkey=?2) ORDER BY CASE WHEN shortuid=?2 THEN 0 ELSE 1 END LIMIT 1",
+        g_cluster_cfg.shortuid, id);
+    if (rescols[0][0] == '\0') return 0;
+    strlcpy(shortuid, rescols[0], shortsz);
+    if (clid) strlcpy(clid, rescols[1], clidsz);
+    return 1;
+}
+
+static int country_has_column(const char *table, const char *column)
+{
+    char sql[160];
+    snprintf(sql, sizeof(sql), "SELECT name FROM pragma_table_info('%s') WHERE name=?", table);
+    return !strcmp(sqlQueryBind1(sql, column), column);
+}
+
+static void country_channel_endpoint(const char *channel, char *out, size_t outsz)
+{
+    const char *p;
+    size_t n = 0;
+    out[0] = '\0';
+    if (!strncasecmp(channel, "PJSIP/", 6)) p = channel + 6;
+    else if (!strncasecmp(channel, "SIP/", 4)) p = channel + 4;
+    else return;
+    while (p[n] && p[n] != '-' && p[n] != '@' && p[n] != ';' && n + 1 < outsz) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+static int country_same_number(const char *a, const char *b)
+{
+    char da[MAX_EXT_LEN], db[MAX_EXT_LEN];
+    if (!a[0] || !b[0]) return 0;
+    if (!strcmp(a, b)) return 1;
+    if (!country_derive(da, sizeof(da), a) && !country_local_expand(da, sizeof(da), a)) return 0;
+    if (!country_derive(db, sizeof(db), b) && !country_local_expand(db, sizeof(db), b)) return 0;
+    return !strcmp(da, db);
+}
+
+static void country_switch_tenant(agi_session_t *s, const char *tenant)
+{
+    cluster_cfg_t owner;
+    if (!tenant[0] || !strcmp(tenant, g_cluster_cfg.shortuid)) return;
+    if (load_cluster_cfg(tenant, &owner) == 0 && owner.serving_country[0] != '\0') {
+        g_cluster_cfg = owner;
+        strlcpy(s->call->myCluster, owner.shortuid, sizeof(s->call->myCluster));
+        strlcpy(s->call->myClusterContext, owner.shortuid, sizeof(s->call->myClusterContext));
+        strlcpy(s->call->myClusterclid, owner.clusterclid, sizeof(s->call->myClusterclid));
+    }
+}
+
+/* Resolve the tenant and extension responsible for an outbound call. */
+static void country_resolve_owner(agi_session_t *s)
+{
+    char fwd_tenant[MAX_CLUSTER_LEN], fwd_ext[MAX_EXT_LEN], fwd_xfer[260];
+    char blind[128], attended[128], signature[260];
+    char twin_ext[MAX_EXT_LEN], twin_num[MAX_EXT_LEN], inbound[16];
+    char transfer[128] = {'\0'};
+    char endpoint[MAX_EXT_LEN], phone[MAX_EXT_LEN];
+    const char *dialed;
+    int twin = 0;
+
+    if (country_owner_resolved || !country_enabled()) return;
+    country_owner_resolved = 1;
+    dialed = country_original_dialed[0] ? country_original_dialed : s->call->extension;
+
+    country_get_var(s, "PBX3_FWD_TENANT", fwd_tenant, sizeof(fwd_tenant));
+    country_get_var(s, "PBX3_FWD_EXT", fwd_ext, sizeof(fwd_ext));
+    country_get_var(s, "PBX3_FWD_XFER", fwd_xfer, sizeof(fwd_xfer));
+    country_get_var(s, "PBX3_INBOUND", inbound, sizeof(inbound));
+    country_transfers(s, blind, sizeof(blind), attended, sizeof(attended));
+    snprintf(signature, sizeof(signature), "%s|%s", blind, attended);
+
+    if (fwd_tenant[0]) {
+        country_switch_tenant(s, fwd_tenant);
+        country_forwarded = 1;
+        if (country_find_phone(fwd_ext, phone, sizeof(phone), NULL, 0))
+            strlcpy(country_owner_phone, phone, sizeof(country_owner_phone));
+    }
+
+    if (!strncasecmp(s->call->channel, "Local/", 6)) {
+        country_get_var(s, "PBX3_TWIN_EXT", twin_ext, sizeof(twin_ext));
+        country_get_var(s, "PBX3_TWIN_NUM", twin_num, sizeof(twin_num));
+        if (twin_ext[0] && country_same_number(twin_num, dialed)) {
+            twin = 1;
+            country_forwarded = 1;
+            country_owner_phone[0] = '\0';
+            if (country_find_phone(twin_ext, phone, sizeof(phone), NULL, 0))
+                strlcpy(country_owner_phone, phone, sizeof(country_owner_phone));
+        } else if (!country_forwarded && country_has_column("queue", "members")) {
+            /* Older generated dialplans do not mark queue entries. */
+            char members[MAX_SQL_CLEN];
+            char *tok;
+            strlcpy(members, sqlQueryBind2(
+                "SELECT members FROM queue WHERE cluster=?1 AND "
+                "instr(' ' || replace(replace(replace(coalesce(members,''),char(10),' '),char(13),' '),char(9),' ') || ' ', "
+                "' ' || ?2 || ' ') > 0 LIMIT 1",
+                g_cluster_cfg.shortuid, dialed), sizeof(members));
+            for (tok = strtok(members, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
+                if (!strcmp(tok, dialed)) {
+                    country_forwarded = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!twin && (blind[0] || attended[0]) && strcmp(signature, fwd_xfer)) {
+        if (blind[0] && attended[0]) {
+            char previous_blind[260];
+            char *sep;
+            strlcpy(previous_blind, fwd_xfer, sizeof(previous_blind));
+            sep = strchr(previous_blind, '|');
+            if (sep) *sep = '\0';
+            strlcpy(transfer, strcmp(previous_blind, blind) ? blind : attended, sizeof(transfer));
+        } else {
+            strlcpy(transfer, blind[0] ? blind : attended, sizeof(transfer));
+        }
+    }
+    if (transfer[0]) {
+        country_channel_endpoint(transfer, endpoint, sizeof(endpoint));
+        if (endpoint[0]) {
+            char transfer_tenant[MAX_CLUSTER_LEN];
+            strlcpy(transfer_tenant, sqlQueryBind1(
+                "SELECT cluster FROM ipphone WHERE shortuid=? LIMIT 1", endpoint), sizeof(transfer_tenant));
+            if (transfer_tenant[0]) {
+                country_switch_tenant(s, transfer_tenant);
+                if (country_find_phone(endpoint, phone, sizeof(phone), NULL, 0)) {
+                    country_forwarded = 1;
+                    strlcpy(country_owner_phone, phone, sizeof(country_owner_phone));
+                }
+            }
+        }
+    }
+
+    if (!country_forwarded && !strcmp(inbound, "1")) {
+        /* Inbound DID routed directly to an external destination. */
+        country_forwarded = 1;
+    }
+
+    if (!country_forwarded) {
+        country_channel_endpoint(s->call->channel, endpoint, sizeof(endpoint));
+        if (country_find_phone(endpoint, phone, sizeof(phone), NULL, 0) ||
+            (s->call->caller_is_local &&
+             country_find_phone(s->call->callerid, phone, sizeof(phone), NULL, 0))) {
+            strlcpy(country_owner_phone, phone, sizeof(country_owner_phone));
+        }
+    }
+}
+
+static char emergency_number[MAX_EXT_LEN] = {'\0'};
+
+static int country_emergency_row(void *v)
+{
+    char *out = (char *)v;
+    if (!strcmp(rescols[1], "1")) {
+        strlcpy(out, "\001", 256);
+    } else {
+        strlcpy(out, rescols[0], 256);
+    }
+    return 1;
+}
+
+static void country_emergency_list(char *out, size_t outsz)
+{
+    char list[256] = {'\0'};
+    char *p;
+    int rows = 0;
+
+    out[0] = '\0';
+    if (country_enabled() && country_has_column("cluster", "emergency")) {
+        rows = sqlQueryBindEach(
+            "SELECT emergency, emergency IS NULL FROM cluster WHERE shortuid=?",
+            g_cluster_cfg.shortuid, NULL, NULL, 1, country_emergency_row, list);
+    }
+    if (rows <= 0 || list[0] == '\001') {
+        strlcpy(list, sqlQueryBind1("SELECT emergency FROM globals WHERE pkey=?", "global"),
+                sizeof(list));
+    }
+    for (p = list; *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == ',') *p = ' ';
+    }
+    strlcpy(out, list, outsz);
+}
+
+static int country_is_emergency(const char *number)
+{
+    char list[256];
+    size_t n;
+    if (!country_enabled() || !country_digits(number)) return 0;
+    n = strlen(number);
+    if (n < 2 || n > 6) return 0;
+    country_emergency_list(list, sizeof(list));
+    return cos_token_in_list(list, number);
+}
+
+#define EMERGENCY_MAX_TRUNKS 16
+typedef struct {
+    char trunks[EMERGENCY_MAX_TRUNKS][128];
+    int count;
+    const char *number;
+    int pass;
+    char ordinary_route[128];
+} emergency_routes_t;
+
+static void emergency_add_trunk(emergency_routes_t *r, const char *trunk)
+{
+    int i;
+    if (!trunk || !trunk[0] || !strcmp(trunk, "None") || r->count >= EMERGENCY_MAX_TRUNKS)
+        return;
+    if (!strncmp(trunk, "SbcSiteOut", 10) || !strcmp(trunk, "SiteRing")) return;
+    for (i = 0; i < r->count; i++) {
+        if (!strcmp(r->trunks[i], trunk)) return;
+    }
+    strlcpy(r->trunks[r->count++], trunk, sizeof(r->trunks[0]));
+}
+
+static int emergency_route_row(void *v)
+{
+    emergency_routes_t *r = (emergency_routes_t *)v;
+    char plans[MAX_SQL_CLEN];
+    char *tok;
+    int exact = 0;
+    int i;
+
+    strlcpy(plans, rescols[1], sizeof(plans));
+    for (tok = strtok(plans, " \t\r\n,"); tok; tok = strtok(NULL, " \t\r\n,")) {
+        if (!strcmp(tok, r->number)) exact = 1;
+        if (!r->ordinary_route[0] && country_pattern_match(tok, r->number))
+            strlcpy(r->ordinary_route, rescols[0], sizeof(r->ordinary_route));
+    }
+    if ((r->pass == 0 && !exact) || (r->pass == 1 && exact)) return 0;
+    for (i = 2; i <= 5; i++) emergency_add_trunk(r, rescols[i]);
+    return 0;
+}
+
+static int emergency_trunk_row(void *v)
+{
+    emergency_add_trunk((emergency_routes_t *)v, rescols[0]);
+    return 0;
+}
+
+/* Exact emergency numbers generated from the originating tenant's list. */
+void EmergencyDial(agi_session_t *s)
+{
+    emergency_routes_t r;
+    char status[32];
+    char active[16];
+    char technology[128];
+    int pass, i;
+
+    DebugFunctionTrace(__FUNCTION__);
+    country_resolve_owner(s);
+    memset(&r, 0, sizeof(r));
+    r.number = s->call->extension;
+
+    if (!country_enabled()) {
+        agi_exec(s, "Congestion", "");
+        return;
+    }
+
+    if (!country_is_emergency(s->call->extension)) {
+        /* A transfer may have changed the responsible tenant. */
+        r.pass = 2;
+        sqlQueryBindEach(
+            "SELECT pkey,dialplan,path1,path2,path3,path4 FROM route "
+            "WHERE (cluster=?1 OR cluster=?2) AND active='YES' ORDER BY pkey",
+            g_cluster_cfg.shortuid, s->call->myCluster, NULL, 2, emergency_route_row, &r);
+        if (r.ordinary_route[0] && g_parms.argc >= 3) {
+            PARM_KEY = r.ordinary_route;
+            OutRoute(s);
+        } else {
+            agi_exec(s, "Congestion", "");
+        }
+        return;
+    }
+
+    strlcpy(emergency_number, s->call->extension, sizeof(emergency_number));
+    strlcpy(s->call->myClusterclid, g_cluster_cfg.clusterclid, sizeof(s->call->myClusterclid));
+    strlcpy(abstimeout, "TIMEOUT(absolute)=0", sizeof(abstimeout));
+    agi_exec(s, "Set", abstimeout);
+
+    if (pbx3_fleet_mode()) {
+        emergency_add_trunk(&r, "Egress");
+    } else {
+        for (pass = 0; pass < 2; pass++) {
+            r.pass = pass;
+            sqlQueryBindEach(
+                "SELECT pkey,dialplan,path1,path2,path3,path4 FROM route "
+                "WHERE (cluster=?1 OR cluster=?2) AND active='YES' "
+                "ORDER BY CASE WHEN pkey='MainOut' THEN 0 ELSE 1 END, pkey",
+                g_cluster_cfg.shortuid, s->call->myCluster, NULL, 2, emergency_route_row, &r);
+        }
+        if (country_has_column("trunks", "cluster")) {
+            sqlQueryBindEach(
+                "SELECT pkey FROM trunks WHERE (cluster=?1 OR cluster="
+                "(SELECT pkey FROM cluster WHERE shortuid=?1)) AND active='YES' ORDER BY pkey",
+                g_cluster_cfg.shortuid, NULL, NULL, 1, emergency_trunk_row, &r);
+        }
+    }
+
+    for (i = 0; i < r.count; i++) {
+        sqlQueryBind1("SELECT active,technology FROM trunks WHERE pkey=?", r.trunks[i]);
+        strlcpy(active, rescols[0], sizeof(active));
+        strlcpy(technology, rescols[1], sizeof(technology));
+        if (strcmp(active, "YES")) continue;
+        if (!strcmp(technology, "SailToSail") || !strcmp(technology, "InterSARK")) continue;
+
+        strlcpy(s->call->extension, emergency_number, sizeof(s->call->extension));
+        agi_set_variable(s, "DIALSTATUS", "");
+        OutVoip(s, r.trunks[i]);
+        country_get_var(s, "DIALSTATUS", status, sizeof(status));
+        if (!strcmp(status, "ANSWER") || !strcmp(status, "CANCEL")) {
+            emergency_number[0] = '\0';
+            return;
+        }
+    }
+
+    snprintf(vmsg, sizeof(vmsg), "Emergency call %.10s could not be completed for tenant %.40s",
+             emergency_number, g_cluster_cfg.shortuid);
+    agi_verbose(s, vmsg, 1);
+    emergency_number[0] = '\0';
+    agi_exec(s, "Congestion", "");
+}
+
 void OutRoute(agi_session_t *s)
 {
     
     DebugFunctionTrace(__FUNCTION__);
+    country_resolve_owner(s);
+
+    if (country_is_emergency(s->call->extension)) {
+        EmergencyDial(s);
+        return;
+    }
+
+    /* A transfer or forward may select a different owner than the dialplan context. */
+    if (country_enabled() && country_forwarded && g_parms.argc >= 3 && PARM_KEY != NULL) {
+        char route_cluster[MAX_CLUSTER_LEN];
+        strlcpy(route_cluster, sqlQueryBind1("SELECT cluster FROM route WHERE pkey=?", PARM_KEY),
+                sizeof(route_cluster));
+        if (route_cluster[0] && strcmp(route_cluster, g_cluster_cfg.shortuid) &&
+            strcmp(route_cluster, s->call->myCluster)) {
+            char route_owner[MAX_CLUSTER_LEN];
+            strlcpy(route_owner, sqlQueryBind1(
+                "SELECT shortuid FROM cluster WHERE pkey=? OR shortuid=?1 LIMIT 1", route_cluster),
+                sizeof(route_owner));
+            if (strcmp(route_owner, g_cluster_cfg.shortuid)) {
+                char derived[MAX_EXT_LEN];
+                char emergency[128];
+                strlcpy(emergency, sqlQueryBind1("SELECT emergency FROM globals WHERE pkey=?", "global"),
+                        sizeof(emergency));
+                if (!cos_token_in_list(emergency, s->call->extension)) {
+                    if (country_derive(derived, sizeof(derived), s->call->extension)) {
+                        strlcpy(s->call->extension, derived, sizeof(s->call->extension));
+                        E164Dial(s);
+                    } else {
+                        agi_exec(s, "Congestion", "");
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     char path[4][128] = {{'\0'}};
     char active[4] = {'\0'};
@@ -1166,6 +1819,28 @@ void OutRoute(agi_session_t *s)
             OutVoip(s, path[0]);
         }
         return;
+    }
+
+    /* Send a non-emergency service code to a trunk on this route that defines it. */
+    if (country_enabled() && cos_is_service_code(s->call->extension) &&
+        country_has_column("trunks", "cos_map"))
+    {
+        for (i = 0; i < 3; i++)
+        {
+            char mappings[MAX_SQL_CLEN];
+            char mapped[MAX_EXT_LEN];
+            if (!path[i][0] || !strcmp(path[i], "None"))
+                continue;
+            if (strcmp(sqlQueryBind1("SELECT active FROM trunks WHERE pkey=?", path[i]), "YES"))
+                continue;
+            strlcpy(mappings, sqlQueryBind1("SELECT cos_map FROM trunks WHERE pkey=?", path[i]),
+                    sizeof(mappings));
+            if (cos_lookup_mapping(mappings, s->call->extension, mapped, sizeof(mapped)) == 2)
+            {
+                last = i;
+                break;
+            }
+        }
     }
 
     /*
@@ -1715,12 +2390,21 @@ static int pbx3_cos_reject(agi_session_t *s)
     return 1;
 }
 
+static int pbx3_cos_derive(char *out, size_t outsz, const char *number, const char *home_cc)
+{
+    if (!strcmp(g_cluster_cfg.serving_country, "CUSTOM"))
+    {
+        return cos_derive_e164_custom(out, outsz, number, home_cc, g_cluster_cfg.serving_country_prefixes);
+    }
+    return cos_derive_e164(out, outsz, number, home_cc);
+}
+
 static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
                          const char *trunk, const char *technology,
                          const char *peername, const char *preSel)
 {
     char cosstart[8] = {'\0'};
-    char emergency[128] = {'\0'};
+    char emergency[256] = {'\0'};
     char endpoint[MAX_EXT_LEN] = {'\0'};
     char profile[MAX_EXT_LEN] = {'\0'};
     char state[16] = {'\0'};
@@ -1746,11 +2430,18 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
         return 0;
     }
 
-    strlcpy(emergency, sqlQueryBind1("SELECT emergency FROM globals WHERE pkey=?", "global"),
-            sizeof(emergency));
-    if (habit != NULL && cos_token_in_list(emergency, habit))
+    if (country_enabled())
     {
-        return 0;
+        country_emergency_list(emergency, sizeof(emergency));
+        if (emergency_number[0] || (habit != NULL && country_is_emergency(habit)))
+            return 0;
+    }
+    else
+    {
+        strlcpy(emergency, sqlQueryBind1("SELECT emergency FROM globals WHERE pkey=?", "global"),
+                sizeof(emergency));
+        if (habit != NULL && cos_token_in_list(emergency, habit))
+            return 0;
     }
 
     intersite = (technology != NULL &&
@@ -1805,7 +2496,7 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
                     strlcpy(check, e164, sizeof(check));
                     strlcpy(secondary, mapped, sizeof(secondary));
                 }
-                else if (!fleet && cos_derive_e164(derived, sizeof(derived), e164, home_cc))
+                else if (!fleet && pbx3_cos_derive(derived, sizeof(derived), e164, home_cc))
                 {
                     strlcpy(check, derived, sizeof(check));
                     strlcpy(secondary, mapped, sizeof(secondary));
@@ -1829,7 +2520,7 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
                 {
                     strlcpy(secondary, e164, sizeof(secondary));
                 }
-                else if (cos_derive_e164(derived, sizeof(derived), e164, home_cc))
+                else if (pbx3_cos_derive(derived, sizeof(derived), e164, home_cc))
                 {
                     strlcpy(secondary, derived, sizeof(secondary));
                 }
@@ -1840,8 +2531,8 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
             }
             else if (e164[0] != '+')
             {
-                int have_dialed = cos_derive_e164(check, sizeof(check), dialed, home_cc);
-                int have_sent = cos_derive_e164(derived, sizeof(derived), e164, home_cc);
+                int have_dialed = pbx3_cos_derive(check, sizeof(check), dialed, home_cc);
+                int have_sent = pbx3_cos_derive(derived, sizeof(derived), e164, home_cc);
                 if (have_dialed && have_sent && strcmp(check, derived))
                 {
                     strlcpy(secondary, derived, sizeof(secondary));
@@ -1866,14 +2557,22 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
 
 
     cos_endpoint_from_channel(s->call->channel, endpoint, sizeof(endpoint));
-    found_phone = cos_lookup_phone_profile(s, endpoint, profile, sizeof(profile));
-    if (!found_phone)
+    if (country_enabled() && country_forwarded)
     {
-        found_phone = cos_lookup_phone_profile(s, s->call->callerid, profile, sizeof(profile));
+        /* Forwarded calls use the forwarding extension's profile, or the tenant default. */
+        found_phone = cos_lookup_phone_profile(s, country_owner_phone, profile, sizeof(profile));
     }
-    if (!found_phone && s->call->rdnis_is_set)
+    else
     {
-        found_phone = cos_lookup_phone_profile(s, s->call->rdnis, profile, sizeof(profile));
+        found_phone = cos_lookup_phone_profile(s, endpoint, profile, sizeof(profile));
+        if (!found_phone)
+        {
+            found_phone = cos_lookup_phone_profile(s, s->call->callerid, profile, sizeof(profile));
+        }
+        if (!found_phone && s->call->rdnis_is_set)
+        {
+            found_phone = cos_lookup_phone_profile(s, s->call->rdnis, profile, sizeof(profile));
+        }
     }
     (void)found_phone;
 
@@ -1935,8 +2634,25 @@ void OutVoip(agi_session_t *s, char *key)
     char preSel[MAX_PRESEL_LEN] = {'\0'};
     char recRet[8] = {'\0'};
 
+    country_resolve_owner(s);
+
+    if (country_enabled() && !emergency_number[0])
+    {
+        char dialed[MAX_EXT_LEN];
+        char prefix[MAX_PRESEL_LEN];
+        strlcpy(dialed, s->call->extension, sizeof(dialed));
+        if (!country_is_emergency(dialed))
+        {
+            strlcpy(prefix, sqlQueryBind1("SELECT \"match\" FROM trunks WHERE pkey=?", key), sizeof(prefix));
+            if (prefix[0])
+                StripPreselect(prefix, dialed);
+        }
+        if (country_is_emergency(dialed))
+            strlcpy(emergency_number, dialed, sizeof(emergency_number));
+    }
+
     /* Tenant + instance maxout before any trunk Dial (also covers OutTrunk). */
-    if (pbx3_concur_check_outbound(s))
+    if (!emergency_number[0] && pbx3_concur_check_outbound(s))
     {
         return;
     }
@@ -1957,7 +2673,48 @@ void OutVoip(agi_session_t *s, char *key)
         strlcpy(peername, desc, sizeof(peername));
     }
 
-    if (strcmp(transform, ""))
+    char country_dialed[MAX_EXT_LEN] = {'\0'};
+    int preserve_emergency = 0;
+    int preserve_service = 0;
+    if (g_cluster_cfg.serving_country[0] != '\0')
+    {
+        strlcpy(country_dialed, s->call->extension, sizeof(country_dialed));
+        if (emergency_number[0])
+        {
+            strlcpy(country_dialed, emergency_number, sizeof(country_dialed));
+            preserve_emergency = 1;
+        }
+        else
+        {
+            if (strcmp(preSel, ""))
+                StripPreselect(preSel, country_dialed);
+            preserve_emergency = country_is_emergency(country_dialed);
+            if (preserve_emergency)
+                strlcpy(emergency_number, country_dialed, sizeof(emergency_number));
+        }
+        if (!preserve_emergency && country_has_column("trunks", "cos_map"))
+        {
+            char mappings[MAX_SQL_CLEN];
+            char mapped[MAX_EXT_LEN];
+            strlcpy(mappings, sqlQueryBind1("SELECT cos_map FROM trunks WHERE pkey=?", key),
+                    sizeof(mappings));
+            if (cos_lookup_mapping(mappings, country_dialed, mapped, sizeof(mapped)) == 2)
+                preserve_service = 1;
+        }
+    }
+
+    if (preserve_emergency)
+    {
+        /* Emergency calls always send the original short digits. */
+        strlcpy(number, emergency_number, sizeof(number));
+        strlcpy(abstimeout, "TIMEOUT(absolute)=0", sizeof(abstimeout));
+    }
+    else if (preserve_service)
+    {
+        /* Non-emergency service codes keep their short digits and remain subject to CoS. */
+        strlcpy(number, country_dialed, sizeof(number));
+    }
+    else if (strcmp(transform, ""))
     {
         Mangle(s, preSel, transform, "", number, sizeof(number));
     }
@@ -1967,6 +2724,37 @@ void OutVoip(agi_session_t *s, char *key)
         if (strcmp(preSel, ""))
         {
             StripPreselect(preSel, number);
+        }
+    }
+
+    if (country_enabled() && !preserve_emergency && cos_is_e164(number) &&
+        strcmp(technology, "SailToSail") && strcmp(technology, "InterSARK") &&
+        strncmp(key ? key : "", "SbcSiteOut", 10) && strcmp(key ? key : "", "SiteRing"))
+    {
+        char mixed[16];
+        strlcpy(mixed, sqlQueryBind1(
+            "SELECT count(*) FROM cluster WHERE coalesce(active,'YES')='YES' AND "
+            "coalesce(serving_country,'')<>'' AND serving_country<>?",
+            g_cluster_cfg.serving_country), sizeof(mixed));
+        if (atoi(mixed) > 0)
+        {
+            char intended[MAX_EXT_LEN] = {'\0'};
+            char mapped[MAX_EXT_LEN] = {'\0'};
+            int mapping = 0;
+            if (country_has_column("trunks", "cos_map"))
+            {
+                char mappings[MAX_SQL_CLEN];
+                strlcpy(mappings, sqlQueryBind1("SELECT cos_map FROM trunks WHERE pkey=?", key), sizeof(mappings));
+                mapping = cos_lookup_mapping(mappings, country_dialed, mapped, sizeof(mapped));
+                if (!mapping)
+                    mapping = cos_lookup_mapping(mappings, s->call->extension, mapped, sizeof(mapped));
+            }
+            if (!mapping && country_derive(intended, sizeof(intended), country_dialed) &&
+                strcmp(intended, number))
+            {
+                /* A shared trunk may transform national digits for another country. */
+                strlcpy(number, intended, sizeof(number));
+            }
         }
     }
 
@@ -1991,7 +2779,7 @@ void OutVoip(agi_session_t *s, char *key)
         // though they normally send a DDI on an outbound call.
         if (strcmp(technology, "SailToSail") && strcmp(technology, "InterSARK"))
     {
-        outboundClip(s, PARM_KEY);
+        outboundClip(s, country_enabled() ? key : PARM_KEY);
     }
     // ENDCLIP
 
@@ -2022,6 +2810,36 @@ void OutVoip(agi_session_t *s, char *key)
 
     strlcpy(recRet, SetRecord(s, s->call->callerid, "Outbound"), sizeof(recRet));
     strlcat(dialString, recRet, sizeof(dialString));
+
+    if (country_enabled())
+    {
+        /* Only fleet Egress carries emergency or service-code markers to the edge. */
+        agi_set_variable(s, "__PBX3_EDGE_CALL", "");
+        if (key && !strcmp(key, "Egress") && pbx3_fleet_mode() &&
+            (preserve_emergency || preserve_service))
+        {
+            char marker[256];
+            const char *tenant = g_cluster_cfg.shortuid;
+            const char *country = g_cluster_cfg.serving_country;
+            size_t j;
+            int safe = 1;
+            for (j = 0; tenant[j]; j++)
+                if (!isalnum((unsigned char)tenant[j]) && tenant[j] != '-' && tenant[j] != '_')
+                    safe = 0;
+            for (j = 0; country[j]; j++)
+                if (!isalpha((unsigned char)country[j]))
+                    safe = 0;
+            if (safe && strcmp(technology, "IAX2"))
+            {
+                snprintf(marker, sizeof(marker), "kind=%s;tenant=%s;country=%s;number=%s",
+                         preserve_emergency ? "emergency" : "service",
+                         tenant, country, number);
+                agi_set_variable(s, "__PBX3_EDGE_CALL", marker);
+                strlcat(dialString, "b(pbx3-pre-dial^s^1)", sizeof(dialString));
+            }
+        }
+    }
+
     /* Abs timeout */
     agi_exec(s, "Set", abstimeout);
     agi_exec(s, "Dial", dialString);
@@ -2142,6 +2960,12 @@ void LepDial(agi_session_t *s)
         strlcpy(celltwindial, "&Local/", sizeof(celltwindial));
         strlcat(celltwindial, cellphone, sizeof(celltwindial));
         strlcat(celltwindial, "@", sizeof(celltwindial));
+        if (country_enabled())
+        {
+            /* Inherited only by the dialed legs; applies to this twin destination. */
+            agi_set_variable(s, "__PBX3_TWIN_EXT", s->call->extension);
+            agi_set_variable(s, "__PBX3_TWIN_NUM", cellphone);
+        }
         strlcat(celltwindial, s->call->myClusterContext, sizeof(celltwindial));
     }
     /* Phase G: PrepDial sets PBX3_DIAL and returns — dialplan Dial owns the bridge. */
@@ -2761,6 +3585,7 @@ char * CFCheck(agi_session_t *s, char *type, char *number)
 /**
  *  and branch...
  */
+        country_mark_forward(s, number);
         agi_set_priority(s, 1);
         agi_set_extension(s, cfnum);
         agi_set_context(s, s->call->myClusterContext);
@@ -2789,6 +3614,16 @@ void CFToggle(agi_session_t *s)
     sipId = strtok(NULL,"-");
 
     GetExt(toNum, sizeof(toNum), PARM_CMD);
+
+    if (country_enabled() && toNum[0] != '\0') {
+        char normalized[MAX_EXT_LEN], phone[MAX_EXT_LEN];
+        if (!country_find_phone(toNum, phone, sizeof(phone), NULL, 0)) {
+            if (country_derive(normalized, sizeof(normalized), toNum) ||
+                country_local_expand(normalized, sizeof(normalized), toNum)) {
+                strlcpy(toNum, normalized, sizeof(toNum));
+            }
+        }
+    }
 
     DBPut(s, PARM_KEY, sipId, toNum);
 
@@ -3066,6 +3901,9 @@ void Ingress(agi_session_t *s)
     char alertinfo[128] = {'\0'};
     char clicluster[MAX_CLUSTER_LEN] = {'\0'};
     char setcdrcmduser[64] = "CDR(userfield)=";
+    char received_clid[MAX_EXT_LEN] = {'\0'};
+    char normalized_clid[MAX_EXT_LEN] = {'\0'};
+    char inbound_cluster[MAX_CLUSTER_LEN] = {'\0'};
 
     /* Tenant + instance maxin (GROUP set/count matched; shortuid-keyed). */
     if (pbx3_concur_check_inbound(s))
@@ -3110,6 +3948,47 @@ void Ingress(agi_session_t *s)
         agi_exec(s, "Set", clidstrng);
     }
 
+    strlcpy(received_clid, s->call->callerid, sizeof(received_clid));
+    strlcpy(inbound_cluster, sqlQueryBind1("SELECT cluster FROM inroutes WHERE pkey=?", PARM_KEY),
+            sizeof(inbound_cluster));
+    if (inbound_cluster[0] != '\0' && strcmp(inbound_cluster, s->call->myCluster) != 0)
+    {
+        cluster_cfg_t receiving;
+        if (load_cluster_cfg(inbound_cluster, &receiving) == 0 && receiving.serving_country[0] != '\0')
+        {
+            g_cluster_cfg = receiving;
+            strlcpy(s->call->myCluster, inbound_cluster, sizeof(s->call->myCluster));
+            strlcpy(s->call->myClusterContext, inbound_cluster, sizeof(s->call->myClusterContext));
+        }
+    }
+    if (country_enabled() && inbound_cluster[0] != '\0' && received_clid[0] != '\0')
+    {
+        char presentation[64];
+        country_get_var(s, "CALLERID(pres)", presentation, sizeof(presentation));
+        if (strncmp(presentation, "prohib", 6) != 0 &&
+            strncmp(presentation, "unavailable", 11) != 0 &&
+            strcasecmp(s->call->calleridname, "anonymous") != 0 &&
+            strcasecmp(s->call->calleridname, "withheld") != 0)
+        {
+            if (!country_derive(normalized_clid, sizeof(normalized_clid), received_clid))
+            {
+                country_local_expand(normalized_clid, sizeof(normalized_clid), received_clid);
+            }
+            if (normalized_clid[0] != '\0')
+            {
+                strlcpy(s->call->callerid, normalized_clid, sizeof(s->call->callerid));
+                snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", normalized_clid);
+                agi_exec(s, "Set", clidstrng);
+            }
+        }
+    }
+    if (country_enabled())
+    {
+        /* An inbound trunk call is external even when the carrier sends a short number. */
+        s->call->caller_is_local = FALSE;
+        agi_set_variable(s, "__PBX3_INBOUND", "1");
+    }
+
     //...check CLIP routing and recurse if set
     //... This needs to change to a cluster-centric treatment ////////////////////////////////////////////////
 
@@ -3119,11 +3998,18 @@ void Ingress(agi_session_t *s)
         {
             if (strcmp(s->call->callerid, PARM_KEY))
             {
-                strlcpy(clicluster, sqlQueryBind1("SELECT cluster FROM inroutes WHERE pkey=?", s->call->callerid), sizeof(clicluster));
+                char clip_key[MAX_EXT_LEN];
+                strlcpy(clip_key, s->call->callerid, sizeof(clip_key));
+                strlcpy(clicluster, sqlQueryBind1("SELECT cluster FROM inroutes WHERE pkey=?", clip_key), sizeof(clicluster));
+                if (strcmp(s->call->myCluster, clicluster) != 0 && strcmp(received_clid, clip_key) != 0)
+                {
+                    strlcpy(clip_key, received_clid, sizeof(clip_key));
+                    strlcpy(clicluster, sqlQueryBind1("SELECT cluster FROM inroutes WHERE pkey=?", clip_key), sizeof(clicluster));
+                }
                 if (!strcmp(s->call->myCluster, clicluster))
                 {
                     agi_set_priority(s, 1);
-                    agi_set_extension(s, s->call->callerid);
+                    agi_set_extension(s, clip_key);
                     agi_set_context(s, "mainmenu");
                     return;
                 }
@@ -3149,10 +4035,16 @@ void Ingress(agi_session_t *s)
         agi_exec(s, "Set", clidstrng);
     }
 
-    if (clid_block_should_reject(rescols[6], s->call->callerid))
     {
-        agi_exec(s, "Hangup", "");
-        return;
+        char block_cluster[MAX_CLUSTER_LEN];
+        strlcpy(block_cluster, country_enabled() ? inbound_cluster : rescols[6], sizeof(block_cluster));
+        if (clid_block_should_reject(block_cluster, s->call->callerid) ||
+            (strcmp(received_clid, s->call->callerid) != 0 &&
+             clid_block_should_reject(block_cluster, received_clid)))
+        {
+            agi_exec(s, "Hangup", "");
+            return;
+        }
     }
 
     if (strcmp(g_cluster_cfg.lterm_str, "YES"))
@@ -3655,6 +4547,7 @@ void IVRAction(agi_session_t *s, char *menu, char *press)
     //  Route it
     if (strcmp(action, "None"))
     {
+        country_mark_forward(s, "");
         agi_set_priority(s, 1);
         agi_set_extension(s, action);
         agi_set_context(s, s->call->myClusterContext);
@@ -3820,6 +4713,240 @@ void QLogWrite(char *buffer)
 /*
     END OF code for Queuemetrics
 */
+static int country_usable_clid(const char *clid)
+{
+    const char *p;
+    int digits = 0;
+    if (clid == NULL || strlen(clid) <= 5) return 0;
+    for (p = clid; *p; p++) {
+        if (*p >= '0' && *p <= '9') digits++;
+        else if (*p == '+' && p == clid) continue;
+        else if (*p == ' ' || *p == '-' || *p == '(' || *p == ')' || *p == '.') continue;
+        else return 0;
+    }
+    return digits > 5;
+}
+
+/* A shared trunk caller ID must identify the current country on mixed-country instances. */
+static int country_trunk_clid_allowed(const char *trunk, const char *clid)
+{
+    char mixed[16], trunk_owner[MAX_CLUSTER_LEN] = {'\0'};
+    char derived[MAX_EXT_LEN];
+    int dedicated = 0;
+
+    strlcpy(mixed, sqlQueryBind1(
+        "SELECT count(*) FROM cluster WHERE coalesce(active,'YES')='YES' AND "
+        "coalesce(serving_country,'')<>'' AND serving_country<>?",
+        g_cluster_cfg.serving_country), sizeof(mixed));
+    if (atoi(mixed) == 0) return 1;
+
+    if (country_has_column("trunks", "cluster")) {
+        strlcpy(trunk_owner, sqlQueryBind1("SELECT cluster FROM trunks WHERE pkey=?", trunk ? trunk : ""),
+                sizeof(trunk_owner));
+    }
+    if (trunk_owner[0] && (!strcmp(trunk_owner, g_cluster_cfg.shortuid))) {
+        dedicated = 1;
+        if (country_has_column("route", "path1")) {
+            char shared[16];
+            strlcpy(shared, sqlQueryBind2(
+                "SELECT count(*) FROM route r JOIN cluster c ON (c.shortuid=r.cluster OR c.pkey=r.cluster) "
+                "WHERE c.shortuid<>?1 AND coalesce(c.active,'YES')='YES' AND "
+                "(r.path1=?2 OR r.path2=?2 OR r.path3=?2 OR r.path4=?2)",
+                g_cluster_cfg.shortuid, trunk ? trunk : ""), sizeof(shared));
+            if (atoi(shared) > 0) dedicated = 0;
+        }
+    }
+
+    if (!country_derive(derived, sizeof(derived), clid)) return 0;
+    if (strncmp(derived + 1, g_cluster_cfg.countrycode, strlen(g_cluster_cfg.countrycode))) return 0;
+
+    if (dedicated) return 1;
+
+    /* US and Canada share +1, so a shared number does not identify the country. */
+    if (!strcmp(g_cluster_cfg.countrycode, "1")) {
+        char same_code[16];
+        strlcpy(same_code, sqlQueryBind1(
+            "SELECT count(*) FROM cluster WHERE coalesce(active,'YES')='YES' AND "
+            "coalesce(serving_country,'')<>'' AND serving_country<>? AND CAST(countrycode AS TEXT)='1'",
+            g_cluster_cfg.serving_country), sizeof(same_code));
+        if (atoi(same_code) > 0) return 0;
+    }
+
+    /* National-format trunk caller IDs are ambiguous across countries. */
+    if (clid[0] != '+') {
+        char idd[8], national[8];
+        country_prefixes(idd, sizeof(idd), national, sizeof(national));
+        if (strncmp(clid, idd, strlen(idd))) {
+            /* Accept the carrier form containing the country code without '+'. */
+            if (strcmp(clid, derived + 1)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Determine whether the original caller arrived from an external trunk. */
+static int country_external_caller(agi_session_t *s)
+{
+    char inbound[16], endpoint[MAX_EXT_LEN], phone[MAX_EXT_LEN];
+
+    country_get_var(s, "PBX3_INBOUND", inbound, sizeof(inbound));
+    if (!strcmp(inbound, "1")) return 1;
+
+    country_channel_endpoint(s->call->channel, endpoint, sizeof(endpoint));
+    if (endpoint[0]) {
+        if (sqlQueryBind1("SELECT shortuid FROM ipphone WHERE shortuid=? LIMIT 1", endpoint)[0])
+            return 0;
+        if (sqlQueryBind1("SELECT pkey FROM trunks WHERE peername=?1 OR pkey=?1 LIMIT 1", endpoint)[0])
+            return 1;
+    }
+
+    if (s->call->caller_is_local) return 0;
+    if (country_find_phone(s->call->callerid, phone, sizeof(phone), NULL, 0)) return 0;
+
+    /* Older dialplans may not mark inbound calls carried over Local channels. */
+    if (country_forwarded) {
+        if (s->call->callerid[0] == '+' || country_derive(phone, sizeof(phone), s->call->callerid))
+            return 1;
+        if (!strcasecmp(s->call->callerid, "anonymous") ||
+            !strcasecmp(s->call->callerid, "withheld") ||
+            !strcasecmp(s->call->callerid, "restricted") ||
+            !strcasecmp(s->call->calleridname, "anonymous") ||
+            !strcasecmp(s->call->calleridname, "withheld"))
+            return 1;
+    }
+    return 0;
+}
+
+static void country_set_diversion(agi_session_t *s, const char *number)
+{
+    char count[16];
+    snprintf(clidstrng, sizeof(clidstrng), "CALLERID(RDNIS)=%s", number);
+    agi_exec(s, "Set", clidstrng);
+    /* Asterisk PJSIP sends Diversion only when the redirect count is nonzero. */
+    country_get_var(s, "REDIRECTING(count)", count, sizeof(count));
+    if (atoi(count) < 1)
+        agi_exec(s, "Set", "REDIRECTING(count)=1");
+}
+
+static void country_outbound_clip(agi_session_t *s, char *trunk)
+{
+    char chosen[MAX_EXT_LEN] = {'\0'};
+    char phone[MAX_EXT_LEN], extclid[MAX_EXT_LEN] = {'\0'};
+    char trunkclid[MAX_EXT_LEN] = {'\0'};
+    const char *owner = country_owner_phone;
+    const char *candidates[3];
+    const char *candidate;
+    int i, external;
+
+    country_resolve_owner(s);
+    owner = country_owner_phone;
+    external = country_external_caller(s);
+
+    /* A phone diversion may identify the forwarding extension only through RDNIS. */
+    if (!owner[0] && external && s->call->rdnis_is_set &&
+        country_find_phone(s->call->rdnis, phone, sizeof(phone), NULL, 0)) {
+        owner = s->call->rdnis;
+    }
+    if (owner[0])
+        country_find_phone(owner, phone, sizeof(phone), extclid, sizeof(extclid));
+
+    if (country_has_column("trunks", "callerid")) {
+        strlcpy(trunkclid, sqlQueryBind1("SELECT callerid FROM trunks WHERE pkey=?", trunk ? trunk : ""),
+                sizeof(trunkclid));
+        if (trunkclid[0] && !country_trunk_clid_allowed(trunk, trunkclid)) {
+            snprintf(vmsg, sizeof(vmsg),
+                     "Not using trunk %.40s caller ID for tenant %.40s: it may belong to another country",
+                     trunk ? trunk : "", g_cluster_cfg.shortuid);
+            agi_verbose(s, vmsg, 1);
+            trunkclid[0] = '\0';
+        }
+    }
+
+    /* PBX caller ID priority: extension, tenant, outbound trunk. */
+    candidates[0] = extclid;
+    candidates[1] = g_cluster_cfg.clusterclid;
+    candidates[2] = trunkclid;
+    for (i = 0; i < 3; i++) {
+        candidate = candidates[i];
+        if (!candidate[0]) continue;
+        if (i == 0 && !country_usable_clid(candidate)) continue;
+        if (country_derive(chosen, sizeof(chosen), candidate)) break;
+        chosen[0] = '\0';
+        snprintf(vmsg, sizeof(vmsg),
+                 "Warning: caller ID %.60s for tenant %.40s cannot be converted to +E.164",
+                 candidate, g_cluster_cfg.shortuid);
+        agi_verbose(s, vmsg, 1);
+    }
+    if (!chosen[0]) {
+        /* Let the call proceed, including emergency calls, if no value converts. */
+        for (i = 0; i < 3; i++) {
+            if (i == 0 ? country_usable_clid(candidates[i]) : candidates[i][0] != '\0') {
+                strlcpy(chosen, candidates[i], sizeof(chosen));
+                break;
+            }
+        }
+    }
+
+    if (!country_usable_clid(g_cluster_cfg.clusterclid)) {
+        snprintf(vmsg, sizeof(vmsg),
+                 "Warning: tenant %.40s has no caller ID for callbacks",
+                 g_cluster_cfg.shortuid);
+        agi_verbose(s, vmsg, 1);
+    }
+
+    /* Some carriers identify a withheld caller only by name or number. */
+    if ((country_forwarded || external) && !emergency_number[0] &&
+        (!strcasecmp(s->call->calleridname, "anonymous") ||
+         !strcasecmp(s->call->calleridname, "withheld") ||
+         !strcasecmp(s->call->callerid, "anonymous") ||
+         !strcasecmp(s->call->callerid, "withheld") ||
+         !strcasecmp(s->call->callerid, "restricted"))) {
+        agi_exec(s, "Set", "CALLERID(pres)=prohib");
+    }
+
+    if (external && !emergency_number[0]) {
+        char original[MAX_EXT_LEN] = {'\0'};
+        const char *caller = s->call->callerid;
+        int anonymous = !caller[0] ||
+            !strcasecmp(caller, "anonymous") || !strcasecmp(caller, "unknown") ||
+            !strcasecmp(caller, "withheld") || !strcasecmp(caller, "restricted") ||
+            !strcasecmp(caller, "unavailable");
+
+        if (!anonymous) {
+            /* Hairpin: preserve the original caller and identify the diverting PBX separately. */
+            if (country_derive(original, sizeof(original), caller) ||
+                country_local_expand(original, sizeof(original), caller)) {
+                snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", original);
+                agi_exec(s, "Set", clidstrng);
+            }
+            /* Alphanumeric and short service callers remain as received. */
+        } else if (chosen[0]) {
+            agi_exec(s, "Set", "CALLERID(pres)=prohib");
+            snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", chosen);
+            agi_exec(s, "Set", clidstrng);
+        }
+
+        if (chosen[0]) {
+            country_set_diversion(s, chosen);
+        } else if (s->call->rdnis_is_set) {
+            /* Do not send an internal extension or an upstream diversion as our identity. */
+            agi_exec(s, "Set", "CALLERID(RDNIS)=");
+        }
+        return;
+    }
+
+    if (chosen[0]) {
+        snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", chosen);
+        agi_exec(s, "Set", clidstrng);
+        if (country_forwarded || external || s->call->rdnis_is_set) {
+            country_set_diversion(s, chosen);
+        }
+    } else if (country_forwarded) {
+        /* Do not present the original external caller as the forwarding tenant. */
+        agi_exec(s, "Set", "CALLERID(pres)=prohib");
+    }
+}
+
 void outboundClip(agi_session_t *s, char *key)
 {
 /*
@@ -3831,6 +4958,11 @@ void outboundClip(agi_session_t *s, char *key)
 
 	char clidwork[MAX_EXT_LEN] = {'\0'};
 	const char *sqlclid;
+
+    if (country_enabled()) {
+        country_outbound_clip(s, key);
+        return;
+    }
 
 	// backstop CLID if all else fails - take the trunk's CLID (if it exists)
 	sqlclid = sqlQueryBind1("SELECT callerid FROM trunks WHERE pkey=?", key);

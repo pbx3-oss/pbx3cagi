@@ -1,0 +1,2 @@
+must EXEC Dial PJSIP/999@Other
+exit 0

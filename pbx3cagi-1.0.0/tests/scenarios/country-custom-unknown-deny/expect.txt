@@ -1,0 +1,4 @@
+must SET VARIABLE PBX3_COS_DENY
+must EXEC Hangup
+must-not EXEC Dial
+exit 0

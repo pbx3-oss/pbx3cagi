@@ -1,0 +1,4 @@
+must CALLERID(number)=+442079460101
+must-not CALLERID(RDNIS)=
+must EXEC Dial PJSIP/+442079460900@SoloTrunk
+exit 0

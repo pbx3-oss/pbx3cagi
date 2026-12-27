@@ -1,0 +1,16 @@
+ALTER TABLE cluster ADD COLUMN serving_country TEXT;
+ALTER TABLE cluster ADD COLUMN serving_country_prefixes TEXT;
+ALTER TABLE cluster ADD COLUMN localarea TEXT;
+ALTER TABLE cluster ADD COLUMN localdplan TEXT;
+ALTER TABLE trunks ADD COLUMN callerid TEXT;
+UPDATE cluster SET countrycode='44', serving_country='GB', serving_country_prefixes='00:0', clusterclid='+442079460100', localarea='01924', localdplan='_9XXXXX';
+UPDATE globals SET emergency='999 112';
+INSERT INTO trunks (pkey,active,peername,description,technology,transform,"match",callerid) VALUES ('SoloTrunk','YES','SoloTrunk','Lab trunk','SIP','00:+ 0:+44','','+442079460199');
+CREATE TABLE route (pkey TEXT, cluster TEXT, active TEXT, dialplan TEXT, auth TEXT, path1 TEXT, path2 TEXT, path3 TEXT, path4 TEXT, alternate TEXT, strategy TEXT);
+INSERT INTO route VALUES ('R1','testtn01','YES','_0XXX. _00XX.','NO','SoloTrunk','None','None','None','','');
+INSERT INTO cos (pkey,cluster,dialplan,active,orideopen,orideclosed) VALUES ('HR','testtn01','+1264 +4470','YES','YES','YES');
+INSERT INTO cos_profile (pkey,cluster,is_default) VALUES ('restricted','testtn01','NO');
+INSERT INTO cos (pkey,cluster,dialplan,active) VALUES ('BLOCKNAT','testtn01','+4420','YES');
+INSERT INTO cos_profile_open (cluster,profile_pkey,cos_pkey) VALUES ('testtn01','restricted','BLOCKNAT');
+CREATE TABLE ivrmenu (pkey TEXT, cluster TEXT, timeout TEXT, option0 TEXT, alert0 TEXT, tag0 TEXT, option1 TEXT, alert1 TEXT, tag1 TEXT, option2 TEXT, alert2 TEXT, tag2 TEXT, option3 TEXT, alert3 TEXT, tag3 TEXT, option4 TEXT, alert4 TEXT, tag4 TEXT, option5 TEXT, alert5 TEXT, tag5 TEXT, option6 TEXT, alert6 TEXT, tag6 TEXT, option7 TEXT, alert7 TEXT, tag7 TEXT, option8 TEXT, alert8 TEXT, tag8 TEXT, option9 TEXT, alert9 TEXT, tag9 TEXT, option10 TEXT, alert10 TEXT, tag10 TEXT, option11 TEXT, alert11 TEXT, tag11 TEXT);
+INSERT INTO ivrmenu (pkey,cluster,timeout) VALUES ('9001','testtn01','+442079460900');

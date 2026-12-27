@@ -1,0 +1,2 @@
+must EXEC Dial PJSIP/+441924918076@SoloTrunk
+exit 0

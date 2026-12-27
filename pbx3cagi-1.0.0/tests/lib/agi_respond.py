@@ -93,6 +93,7 @@ def run_scenario(
     argv = (scenario_dir / "argv.txt").read_text(encoding="utf-8").split()
     astdb = load_astdb(scenario_dir)
     variables = load_variables(scenario_dir)
+    dial_results = load_json_map(scenario_dir / "dial_results.json")
 
     env = os.environ.copy()
     tenant_db = os.environ.get("PBX3CAGI_SQLITE_DB")
@@ -141,6 +142,12 @@ def run_scenario(
 
         transcript.append(line.rstrip("\r\n"))
         response = handle_command(line, astdb, variables)
+        # Optional simulated carrier responses, keyed by trunk peer name.
+        if dial_results and line.startswith("EXEC Dial "):
+            for peer, status in dial_results.items():
+                if re.search(r"@" + re.escape(peer) + r"(?:[\s,]|$)", line):
+                    variables["DIALSTATUS"] = status
+                    break
         child.stdin.write(response)
         child.stdin.flush()
 

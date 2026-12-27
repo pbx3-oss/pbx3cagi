@@ -1,0 +1,3 @@
+must EXEC Dial PJSIP/118@SimA
+must-not __PBX3_EDGE_CALL "kind=emergency
+exit 0

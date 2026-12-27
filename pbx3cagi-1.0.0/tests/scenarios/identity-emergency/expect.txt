@@ -1,0 +1,3 @@
+must CALLERID(number)=+33142685300
+must EXEC Dial PJSIP/15@SimA
+exit 0

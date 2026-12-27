@@ -1,0 +1,3 @@
+must EXEC Dial PJSIP/15@SimA
+must-not @Other
+exit 0

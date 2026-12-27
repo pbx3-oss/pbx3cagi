@@ -1,0 +1,3 @@
+must-not CALLERID(number)=+
+must SET EXTENSION 1101
+exit 0

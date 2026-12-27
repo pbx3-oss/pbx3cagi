@@ -1,0 +1,8 @@
+must EXEC Dial PJSIP/112@SimA
+must EXEC Set TIMEOUT(absolute)=0
+must-not EXEC Authenticate
+must-not EXEC Busy
+must-not SET VARIABLE PBX3_COS_DENY
+must-not @SimB
+must-not @Other
+exit 0

@@ -288,6 +288,56 @@ int cos_derive_e164(char *out, size_t outsz, const char *number, const char *hom
     return 0;
 }
 
+/* Custom country prefixes are stored as "<international>:<national>". */
+int cos_derive_e164_custom(char *out, size_t outsz, const char *number, const char *home_cc,
+                           const char *prefixes)
+{
+    char idd[8];
+    const char *sep, *national, *rest;
+    size_t n, len;
+
+    if (out == NULL || outsz == 0) return 0;
+    out[0] = '\0';
+    if (number == NULL || number[0] == '\0') return 0;
+    if (number[0] == '+') return cos_derive_e164(out, outsz, number, home_cc);
+    if (!cos_digits(number) || !cos_digits(home_cc) || strlen(home_cc) > 3 || home_cc[0] == '0') return 0;
+    if (prefixes == NULL || (sep = strchr(prefixes, ':')) == NULL) return 0;
+    n = (size_t)(sep - prefixes);
+    if (n == 0 || n >= sizeof(idd)) return 0;
+    memcpy(idd, prefixes, n);
+    idd[n] = '\0';
+    national = sep + 1;
+    if (!cos_digits(idd) || (national[0] != '\0' && (!cos_digits(national) || strlen(national) > 4))) return 0;
+
+    if (!strncmp(number, idd, strlen(idd))) {
+        return cos_build(out, outsz, "", number + strlen(idd));
+    }
+    len = strlen(number);
+    if (!strcmp(home_cc, "1") && !strcmp(national, "1")) {
+        if (len == 10 && number[0] >= '2') return cos_build(out, outsz, home_cc, number);
+        if (len == 11 && number[0] == '1' && number[1] >= '2') return cos_build(out, outsz, "", number);
+        return 0;
+    }
+    if (national[0] == '\0') {
+        if (len >= 4 && len <= 15 - strlen(home_cc)) return cos_build(out, outsz, home_cc, number);
+        return 0;
+    }
+    if (!strncmp(number, national, strlen(national))) {
+        rest = number + strlen(national);
+        len = strlen(rest);
+        if (len >= 4 && len <= 15 - strlen(home_cc)) return cos_build(out, outsz, home_cc, rest);
+        return 0;
+    }
+    /* Carrier format containing the home country code without '+'. */
+    n = strlen(home_cc);
+    if (!strncmp(number, home_cc, n) && len > n) {
+        rest = number + n;
+        len = strlen(rest);
+        if (len >= 4 && len <= 15 - n) return cos_build(out, outsz, "", number);
+    }
+    return 0;
+}
+
 int cos_is_service_code(const char *number)
 {
     size_t i, n;
