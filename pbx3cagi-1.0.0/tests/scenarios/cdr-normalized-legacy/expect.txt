@@ -1,0 +1,3 @@
+must EXEC Dial
+must-not CDR(dst_normalized)
+exit 0

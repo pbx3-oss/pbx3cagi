@@ -1,0 +1,5 @@
+must EXEC Dial
+must EXEC Set CDR(dst_normalized)=+33891123456
+must EXEC Set CDR(dst_tenant)=testtn01
+must EXEC Set CDR(dst_normalized_alt)=+33142685300
+exit 0

@@ -2399,6 +2399,18 @@ static int pbx3_cos_derive(char *out, size_t outsz, const char *number, const ch
     return cos_derive_e164(out, outsz, number, home_cc);
 }
 
+/* Exact match against the owning tenant's allowed numbers. */
+static int country_allowed_number(const char *number)
+{
+    if (number == NULL || !cos_is_e164(number))
+        return 0;
+    return !strcmp(sqlQueryBind2(
+        "SELECT count(*) FROM cluster WHERE shortuid=?1 AND "
+        "instr(' ' || replace(replace(replace(coalesce(allowed_numbers,''),char(10),' '),char(13),' '),char(9),' ') || ' ', "
+        "' ' || ?2 || ' ') > 0",
+        g_cluster_cfg.shortuid, number), "1");
+}
+
 static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
                          const char *trunk, const char *technology,
                          const char *peername, const char *preSel)
@@ -2556,6 +2568,32 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
     }
 
 
+    if (country_enabled() && !intersite && mapping != 2 &&
+        country_has_column("cluster", "allowed_numbers") &&
+        country_allowed_number(check) &&
+        (!secondary[0] || country_allowed_number(secondary)))
+    {
+        int allowed = 1;
+        char other[MAX_EXT_LEN] = {'\0'};
+
+        if (e164 != NULL && cos_is_e164(e164) && !country_allowed_number(e164))
+            allowed = 0;
+        if (mapping != 1)
+        {
+            if ((country_derive(other, sizeof(other), dialed) ||
+                 country_local_expand(other, sizeof(other), dialed)) &&
+                !country_allowed_number(other))
+                allowed = 0;
+        }
+        if (allowed)
+        {
+            snprintf(vmsg, sizeof(vmsg), "CoS allowed tenant exception e164=%s tenant=%.40s",
+                     check, g_cluster_cfg.shortuid);
+            DebugFunctionMsg(__FUNCTION__, vmsg);
+            return 0;
+        }
+    }
+
     cos_endpoint_from_channel(s->call->channel, endpoint, sizeof(endpoint));
     if (country_enabled() && country_forwarded)
     {
@@ -2615,6 +2653,83 @@ static int pbx3_cos_deny(agi_session_t *s, const char *e164, const char *habit,
              check, habit ? habit : "", profile, closed);
     DebugFunctionMsg(__FUNCTION__, vmsg);
     return pbx3_cos_reject(s);
+}
+
+/* Record the normalized outbound destination separately from the dialed digits. */
+static void country_record_cdr_destination(agi_session_t *s, const char *key,
+                                           const char *dialed, const char *number,
+                                           int excluded)
+{
+    char normalized[MAX_EXT_LEN] = {'\0'};
+    char alternate[MAX_EXT_LEN] = {'\0'};
+    char sent[MAX_EXT_LEN] = {'\0'};
+    char mapped[MAX_EXT_LEN] = {'\0'};
+    char tenant[MAX_CLUSTER_LEN] = {'\0'};
+    char cmd[MAX_EXT_LEN + 64];
+    int mapping = 0;
+    size_t i;
+
+    if (!country_enabled())
+        return;
+
+    if (!excluded)
+    {
+        if (country_has_column("trunks", "cos_map"))
+        {
+            char mappings[MAX_SQL_CLEN];
+            strlcpy(mappings, sqlQueryBind1("SELECT cos_map FROM trunks WHERE pkey=?", key ? key : ""),
+                    sizeof(mappings));
+            mapping = cos_lookup_mapping(mappings, dialed, mapped, sizeof(mapped));
+            if (!mapping && strcmp(dialed, s->call->extension))
+                mapping = cos_lookup_mapping(mappings, s->call->extension, mapped, sizeof(mapped));
+        }
+
+        if (cos_is_e164(number))
+            strlcpy(sent, number, sizeof(sent));
+        else if (number[0] != '\0' && number[0] != '+')
+        {
+            country_derive(sent, sizeof(sent), number);
+        }
+
+        if (mapping == 1)
+            strlcpy(normalized, mapped, sizeof(normalized));
+        else if (cos_is_e164(number))
+            strlcpy(normalized, number, sizeof(normalized));
+        else if (!country_derive(normalized, sizeof(normalized), dialed) &&
+                 !country_local_expand(normalized, sizeof(normalized), dialed))
+            strlcpy(normalized, sent, sizeof(normalized));
+
+        if (sent[0] && strcmp(normalized, sent))
+        {
+            if (normalized[0])
+                strlcpy(alternate, sent, sizeof(alternate));
+            else
+                strlcpy(normalized, sent, sizeof(normalized));
+        }
+        else if (mapping != 1 && cos_is_e164(number))
+        {
+            char intended[MAX_EXT_LEN] = {'\0'};
+            if (country_derive(intended, sizeof(intended), dialed) && strcmp(intended, normalized))
+                strlcpy(alternate, intended, sizeof(alternate));
+        }
+    }
+
+    strlcpy(tenant, g_cluster_cfg.shortuid, sizeof(tenant));
+    for (i = 0; tenant[i]; i++)
+    {
+        if (!isalnum((unsigned char)tenant[i]) && tenant[i] != '-' && tenant[i] != '_')
+        {
+            tenant[0] = '\0';
+            break;
+        }
+    }
+
+    snprintf(cmd, sizeof(cmd), "CDR(dst_normalized)=%s", normalized);
+    agi_exec(s, "Set", cmd);
+    snprintf(cmd, sizeof(cmd), "CDR(dst_normalized_alt)=%s", alternate);
+    agi_exec(s, "Set", cmd);
+    snprintf(cmd, sizeof(cmd), "CDR(dst_tenant)=%s", tenant);
+    agi_exec(s, "Set", cmd);
 }
 
 void OutVoip(agi_session_t *s, char *key)
@@ -2756,6 +2871,15 @@ void OutVoip(agi_session_t *s, char *key)
                 strlcpy(number, intended, sizeof(number));
             }
         }
+    }
+
+    if (country_enabled())
+    {
+        int intersite_cdr = !strcmp(technology, "SailToSail") || !strcmp(technology, "InterSARK") ||
+                            !strncmp(key ? key : "", "SbcSiteOut", 10) || !strcmp(key ? key : "", "SiteRing") ||
+                            !strncmp(peername, "SbcSiteOut", 10) || !strcmp(peername, "SiteRing");
+        country_record_cdr_destination(s, key, country_dialed, number,
+                                       preserve_emergency || preserve_service || intersite_cdr);
     }
 
     if (pbx3_cos_deny(s, number, s->call->extension, key, technology, peername, preSel))
