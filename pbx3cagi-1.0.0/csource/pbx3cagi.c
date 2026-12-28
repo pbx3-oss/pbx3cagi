@@ -2818,6 +2818,26 @@ void OutVoip(agi_session_t *s, char *key)
         }
     }
 
+    /* A tenant may carry its own transform across shared trunks and tenant moves. */
+    if (country_enabled() && key != NULL && country_has_column("cluster", "serving_country_transform") &&
+        strcmp(technology, "SailToSail") && strcmp(technology, "InterSARK") &&
+        strncmp(key, "SbcSiteOut", 10) && strcmp(key, "SiteRing") &&
+        strncmp(peername, "SbcSiteOut", 10) && strcmp(peername, "SiteRing"))
+    {
+        char tenant_transform[MAX_TRANSFORM_LIST_LEN] = {'\0'};
+        strlcpy(tenant_transform,
+                sqlQueryBind1("SELECT serving_country_transform FROM cluster WHERE shortuid=?",
+                              g_cluster_cfg.shortuid),
+                sizeof(tenant_transform));
+        if (tenant_transform[0] != '\0')
+        {
+            int fleet_egress = pbx3_fleet_mode() && (!strcmp(key, "Egress") || !strcmp(key, "EgressFailover"));
+            /* Solo carriers that require another format keep their trunk transform. */
+            if (fleet_egress || strstr(transform, ":+") != NULL)
+                strlcpy(transform, tenant_transform, sizeof(transform));
+        }
+    }
+
     if (preserve_emergency)
     {
         /* Emergency calls always send the original short digits. */
