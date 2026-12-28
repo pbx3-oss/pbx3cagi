@@ -1,0 +1,4 @@
+must CALLERID(number)=+442079460100
+must-not CALLERID(number)=1101
+must EXEC Dial PJSIP/+33142685300@Egress
+exit 0

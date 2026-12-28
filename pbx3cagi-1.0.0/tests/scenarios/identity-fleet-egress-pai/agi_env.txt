@@ -1,0 +1,11 @@
+agi_network: no
+agi_channel: PJSIP/Egress-00000001
+agi_context: testtn01
+agi_extension: 02079460900
+agi_callerid: testex01@testtn01.example
+agi_calleridname: Caller
+agi_uniqueid: test.ordinary
+agi_dnid: 02079460900
+agi_rdnis: unknown
+agi_type: PJSIP
+agi_language: en

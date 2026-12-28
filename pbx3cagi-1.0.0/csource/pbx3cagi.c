@@ -1353,6 +1353,35 @@ static int country_find_phone(const char *id, char *shortuid, size_t shortsz, ch
     return 1;
 }
 
+/* Fleet phones register at the SBC; the home receives those INVITEs on Egress. */
+static int country_fleet_egress_channel(const char *endpoint)
+{
+    if (!pbx3_fleet_mode() || endpoint == NULL || endpoint[0] == '\0')
+        return 0;
+    return !strcmp(endpoint, "Egress") || !strcmp(endpoint, "EgressFailover");
+}
+
+/* Match a phone from CALLERID, including the user part of a PAI AoR. */
+static int country_phone_from_callerid(agi_session_t *s, char *phone, size_t phonesz)
+{
+    char user[MAX_EXT_LEN];
+    const char *id = s->call->callerid;
+    const char *at;
+    size_t n;
+
+    if (country_find_phone(id, phone, phonesz, NULL, 0))
+        return 1;
+    at = strchr(id, '@');
+    if (at == NULL)
+        return 0;
+    n = (size_t)(at - id);
+    if (n == 0 || n >= sizeof(user))
+        return 0;
+    memcpy(user, id, n);
+    user[n] = '\0';
+    return country_find_phone(user, phone, phonesz, NULL, 0);
+}
+
 static int country_has_column(const char *table, const char *column)
 {
     char sql[160];
@@ -1489,8 +1518,8 @@ static void country_resolve_owner(agi_session_t *s)
     if (!country_forwarded) {
         country_channel_endpoint(s->call->channel, endpoint, sizeof(endpoint));
         if (country_find_phone(endpoint, phone, sizeof(phone), NULL, 0) ||
-            (s->call->caller_is_local &&
-             country_find_phone(s->call->callerid, phone, sizeof(phone), NULL, 0))) {
+            ((s->call->caller_is_local || country_fleet_egress_channel(endpoint)) &&
+             country_phone_from_callerid(s, phone, sizeof(phone)))) {
             strlcpy(country_owner_phone, phone, sizeof(country_owner_phone));
         }
     }
@@ -1778,7 +1807,8 @@ void OutRoute(agi_session_t *s)
                 external_channel = sqlQueryBind1(
                     "SELECT pkey FROM trunks WHERE peername=?1 OR pkey=?1 LIMIT 1", endpoint)[0] != '\0';
             }
-            if (!external_channel)
+            /* Fleet phone outbound arrives on Egress; still apply the calling extension's barring. */
+            if (!external_channel || country_fleet_egress_channel(endpoint))
             {
                 strlcpy(barring_phone, sqlQueryBind2(
                     "SELECT shortuid FROM ipphone WHERE (pkey=?2 OR shortuid=?2) AND "
@@ -4985,8 +5015,14 @@ static int country_external_caller(agi_session_t *s)
     if (endpoint[0]) {
         if (sqlQueryBind1("SELECT shortuid FROM ipphone WHERE shortuid=? LIMIT 1", endpoint)[0])
             return 0;
-        if (sqlQueryBind1("SELECT pkey FROM trunks WHERE peername=?1 OR pkey=?1 LIMIT 1", endpoint)[0])
+        if (sqlQueryBind1("SELECT pkey FROM trunks WHERE peername=?1 OR pkey=?1 LIMIT 1", endpoint)[0]) {
+            /* A local phone calling out through the fleet edge is not an external caller. */
+            if (country_fleet_egress_channel(endpoint) &&
+                (s->call->caller_is_local ||
+                 country_phone_from_callerid(s, phone, sizeof(phone))))
+                return 0;
             return 1;
+        }
     }
 
     if (s->call->caller_is_local) return 0;
