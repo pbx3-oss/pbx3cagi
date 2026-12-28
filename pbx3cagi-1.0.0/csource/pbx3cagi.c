@@ -1749,19 +1749,60 @@ void OutRoute(agi_session_t *s)
      * ...and check if the exten is barred (extenAbstimeout=0)
      *
      */
-    if (s->call->caller_is_local)
     {
-        sqlQueryBind2("SELECT abstimeout FROM ipphone WHERE shortuid=? AND cluster=?", s->call->extension, s->call->myCluster);
-        strlcpy(extenAbstimeout, rescols[0], sizeof(extenAbstimeout));
-        if (strcmp(extenAbstimeout, ""))
+        char barring_phone[MAX_EXT_LEN] = {'\0'};
+        char endpoint[MAX_EXT_LEN] = {'\0'};
+        const char *tenant = country_enabled() ? g_cluster_cfg.shortuid : s->call->myCluster;
+
+        country_channel_endpoint(s->call->channel, endpoint, sizeof(endpoint));
+        if (country_enabled() && country_forwarded && country_owner_phone[0])
         {
-            if (atoi(extenAbstimeout) == 0)
+            char blind[128], attended[128];
+            country_transfers(s, blind, sizeof(blind), attended, sizeof(attended));
+            if (blind[0] || attended[0])
+                strlcpy(barring_phone, country_owner_phone, sizeof(barring_phone));
+        }
+        if (!barring_phone[0] && endpoint[0])
+        {
+            strlcpy(barring_phone, sqlQueryBind2(
+                "SELECT shortuid FROM ipphone WHERE shortuid=?2 AND "
+                "(cluster=?1 OR cluster=(SELECT pkey FROM cluster WHERE shortuid=?1)) LIMIT 1",
+                tenant, endpoint), sizeof(barring_phone));
+        }
+        if (!barring_phone[0] && s->call->caller_is_local)
+        {
+            /* Local channels and older channel types identify the caller by extension. */
+            int external_channel = 0;
+            if (endpoint[0] && country_has_column("trunks", "peername"))
             {
-                agi_exec(s, "Playtones", "busy");
-                agi_exec(s, "Busy", "");
-                return;
+                external_channel = sqlQueryBind1(
+                    "SELECT pkey FROM trunks WHERE peername=?1 OR pkey=?1 LIMIT 1", endpoint)[0] != '\0';
             }
-            abstimeint = atoi(extenAbstimeout);
+            if (!external_channel)
+            {
+                strlcpy(barring_phone, sqlQueryBind2(
+                    "SELECT shortuid FROM ipphone WHERE (pkey=?2 OR shortuid=?2) AND "
+                    "(cluster=?1 OR cluster=(SELECT pkey FROM cluster WHERE shortuid=?1)) "
+                    "ORDER BY CASE WHEN pkey=?2 THEN 0 ELSE 1 END LIMIT 1",
+                    tenant, s->call->callerid), sizeof(barring_phone));
+            }
+        }
+        if (barring_phone[0])
+        {
+            sqlQueryBind2("SELECT abstimeout FROM ipphone WHERE shortuid=?1 AND "
+                          "(cluster=?2 OR cluster=(SELECT pkey FROM cluster WHERE shortuid=?2)) LIMIT 1",
+                          barring_phone, tenant);
+            strlcpy(extenAbstimeout, rescols[0], sizeof(extenAbstimeout));
+            if (strcmp(extenAbstimeout, ""))
+            {
+                if (atoi(extenAbstimeout) == 0)
+                {
+                    agi_exec(s, "Playtones", "busy");
+                    agi_exec(s, "Busy", "");
+                    return;
+                }
+                abstimeint = atoi(extenAbstimeout);
+            }
         }
     }
 
@@ -2862,7 +2903,11 @@ void OutVoip(agi_session_t *s, char *key)
         }
     }
 
-    if (country_enabled() && !preserve_emergency && cos_is_e164(number) &&
+    /* An E.164 trunk may leave another country's national number unchanged. */
+    int unmatched_e164 = !preserve_service && transform[0] && strstr(transform, ":+") != NULL &&
+                         !cos_is_e164(number) && country_digits(number) &&
+                         !strcmp(number, country_dialed);
+    if (country_enabled() && !preserve_emergency && (cos_is_e164(number) || unmatched_e164) &&
         strcmp(technology, "SailToSail") && strcmp(technology, "InterSARK") &&
         strncmp(key ? key : "", "SbcSiteOut", 10) && strcmp(key ? key : "", "SiteRing"))
     {
