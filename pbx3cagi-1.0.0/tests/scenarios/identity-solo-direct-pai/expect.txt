@@ -1,0 +1,6 @@
+must CALLERID(number)=+442079460101
+must SET VARIABLE __PBX3_PAID "+442079460100"
+must-not CALLERID(RDNIS)=
+must EXEC Dial PJSIP/+442079460900@SoloTrunk
+must b(pbx3-pre-dial^s^1)
+exit 0

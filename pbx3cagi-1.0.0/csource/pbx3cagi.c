@@ -233,6 +233,7 @@ static void agi_cmd_dispatch(agi_session_t *s, int case_num)
 static int country_enabled(void);
 static int country_is_emergency(const char *number);
 static void country_get_var(agi_session_t *s, char *name, char *out, size_t outsz);
+static void identity_get_inherited(agi_session_t *s, const char *name, char *out, size_t outsz);
 static int cos_token_in_list(const char *list, const char *token);
 
 void agi_init_call_context(agi_session_t *s, int argc, char **argv)
@@ -3057,6 +3058,22 @@ void OutVoip(agi_session_t *s, char *key)
                 strlcat(dialString, "b(pbx3-pre-dial^s^1)", sizeof(dialString));
             }
         }
+        if (strcmp(technology, "IAX2") && strstr(dialString, "pbx3-pre-dial") == NULL)
+        {
+            char paid[MAX_EXT_LEN] = {'\0'};
+            char in_carrier[64] = {'\0'};
+            identity_get_inherited(s, "PBX3_PAID", paid, sizeof(paid));
+            identity_get_inherited(s, "PBX3_IN_CARRIER", in_carrier, sizeof(in_carrier));
+            if (paid[0] || in_carrier[0])
+                strlcat(dialString, "b(pbx3-pre-dial^s^1)", sizeof(dialString));
+        }
+    }
+    else if (strcmp(technology, "IAX2") && strstr(dialString, "pbx3-pre-dial") == NULL)
+    {
+        char paid[MAX_EXT_LEN] = {'\0'};
+        identity_get_inherited(s, "PBX3_PAID", paid, sizeof(paid));
+        if (paid[0])
+            strlcat(dialString, "b(pbx3-pre-dial^s^1)", sizeof(dialString));
     }
 
     /* Abs timeout */
@@ -4105,6 +4122,8 @@ void InNormalize(agi_session_t *s)
         strlcpy(s->call->extension, number, sizeof(s->call->extension));
         agi_set_extension(s, number);
     }
+    if (key && key[0])
+        agi_set_variable(s, "__PBX3_INBOUND_TRUNK", key);
 }
 
 void Ingress(agi_session_t *s)
@@ -4206,6 +4225,16 @@ void Ingress(agi_session_t *s)
         /* An inbound trunk call is external even when the carrier sends a short number. */
         s->call->caller_is_local = FALSE;
         agi_set_variable(s, "__PBX3_INBOUND", "1");
+        {
+            char inbound_trunk[64] = {'\0'};
+            char in_carrier[64] = {'\0'};
+            country_channel_endpoint(s->call->channel, inbound_trunk, sizeof(inbound_trunk));
+            if (inbound_trunk[0])
+                agi_set_variable(s, "__PBX3_INBOUND_TRUNK", inbound_trunk);
+            country_get_var(s, "PJSIP_HEADER(read,X-PBX3-In-Carrier)", in_carrier, sizeof(in_carrier));
+            if (in_carrier[0])
+                agi_set_variable(s, "__PBX3_IN_CARRIER", in_carrier);
+        }
     }
 
     //...check CLIP routing and recurse if set
@@ -5053,6 +5082,182 @@ static void country_set_diversion(agi_session_t *s, const char *number)
         agi_exec(s, "Set", "REDIRECTING(count)=1");
 }
 
+static void identity_policy_value(const char *policy, const char *key, char *out, size_t outsz,
+                                  const char *fallback)
+{
+    const char *p = policy ? policy : "";
+    size_t klen = strlen(key);
+    out[0] = '\0';
+    while (*p) {
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (!strncmp(p, key, klen) && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t n = 0;
+            while (v[n] && v[n] != ';' && n + 1 < outsz) {
+                out[n] = v[n];
+                n++;
+            }
+            out[n] = '\0';
+            return;
+        }
+        while (*p && *p != ';') p++;
+    }
+    if (fallback)
+        strlcpy(out, fallback, outsz);
+}
+
+static int identity_allowed(const char *value, const char *allowed)
+{
+    const char *p, *start;
+    size_t n;
+    if (value == NULL || value[0] == '\0' || allowed == NULL) return 0;
+    n = strlen(value);
+    for (p = allowed; *p; ) {
+        start = p;
+        while (*p && *p != ',') p++;
+        if ((size_t)(p - start) == n && !strncmp(start, value, n))
+            return 1;
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
+static void identity_to_e164(char *out, size_t outsz, const char *number)
+{
+    out[0] = '\0';
+    if (number == NULL || number[0] == '\0') return;
+    country_derive(out, outsz, number) || country_local_expand(out, outsz, number);
+}
+
+static void identity_apply_format(char *out, size_t outsz, const char *number, const char *fmt)
+{
+    char e164[MAX_EXT_LEN] = {'\0'};
+    char idd[8], national[8];
+    const char *cc = g_cluster_cfg.countrycode;
+
+    identity_to_e164(e164, sizeof(e164), number);
+    if (e164[0] == '\0') {
+        out[0] = '\0';
+        return;
+    }
+    if (fmt == NULL || fmt[0] == '\0' || !strcmp(fmt, "plus")) {
+        strlcpy(out, e164, outsz);
+        return;
+    }
+    if (!strcmp(fmt, "e164")) {
+        strlcpy(out, e164[0] == '+' ? e164 + 1 : e164, outsz);
+        return;
+    }
+    if (!strcmp(fmt, "national") && e164[0] == '+' && cc[0] &&
+        !strncmp(e164 + 1, cc, strlen(cc))) {
+        country_prefixes(idd, sizeof(idd), national, sizeof(national));
+        snprintf(out, outsz, "%s%s", national, e164 + 1 + strlen(cc));
+        return;
+    }
+    strlcpy(out, e164, outsz);
+}
+
+static int identity_split_pai(void)
+{
+    const char *n;
+    if (!country_has_column("cluster", "serving_country"))
+        return 0;
+    n = sqlQueryBind1("SELECT count(*) FROM cluster WHERE coalesce(serving_country,'')<>?", "");
+    return n && atoi(n) > 0;
+}
+
+static int identity_send_pai(const char *trunk)
+{
+    char value[8];
+    if (!identity_split_pai())
+        return 0;
+    if (pbx3_fleet_mode() && trunk &&
+        (!strcmp(trunk, "Egress") || !strcmp(trunk, "EgressFailover")))
+        return 1;
+    if (!country_has_column("trunks", "send_pai"))
+        return 0;
+    strlcpy(value, sqlQueryBind1("SELECT send_pai FROM trunks WHERE pkey=?", trunk ? trunk : ""),
+            sizeof(value));
+    return !strcasecmp(value, "YES");
+}
+
+static void identity_load_policy(const char *trunk, char *out, size_t outsz)
+{
+    out[0] = '\0';
+    /* Fleet carriers are configured on the SBC; the node always sends the default recipe. */
+    if (pbx3_fleet_mode())
+        return;
+    if (!country_has_column("trunks", "identity_policy"))
+        return;
+    strlcpy(out, sqlQueryBind1("SELECT identity_policy FROM trunks WHERE pkey=?", trunk ? trunk : ""),
+            outsz);
+}
+
+/* Asterisk stores Set(__VAR) as VAR; the offline harness keeps the exact SET name. */
+static void identity_get_inherited(agi_session_t *s, const char *name, char *out, size_t outsz)
+{
+    char inherit[80];
+    snprintf(inherit, sizeof(inherit), "__%s", name);
+    country_get_var(s, inherit, out, outsz);
+    if (out[0] == '\0')
+        country_get_var(s, (char *)name, out, outsz);
+}
+
+static void identity_inbound_trunk(agi_session_t *s, char *out, size_t outsz)
+{
+    char endpoint[64];
+    identity_get_inherited(s, "PBX3_INBOUND_TRUNK", out, outsz);
+    if (out[0])
+        return;
+    country_channel_endpoint(s->call->channel, endpoint, sizeof(endpoint));
+    if (endpoint[0] && country_has_column("trunks", "pkey") &&
+        !strcmp(sqlQueryBind1("SELECT pkey FROM trunks WHERE pkey=?", endpoint), endpoint))
+        strlcpy(out, endpoint, outsz);
+}
+
+static int identity_same_carrier(const char *inbound, const char *outbound, const char *out_policy)
+{
+    char in_policy[512] = {'\0'}, in_group[64] = {'\0'}, out_group[64] = {'\0'};
+    if (inbound == NULL || inbound[0] == '\0' || outbound == NULL || outbound[0] == '\0')
+        return 0;
+    if (!strcmp(inbound, outbound))
+        return 1;
+    identity_policy_value(out_policy, "carrier_group", out_group, sizeof(out_group), "");
+    if (out_group[0] == '\0' || !country_has_column("trunks", "identity_policy"))
+        return 0;
+    strlcpy(in_policy, sqlQueryBind1("SELECT identity_policy FROM trunks WHERE pkey=?", inbound),
+            sizeof(in_policy));
+    identity_policy_value(in_policy, "carrier_group", in_group, sizeof(in_group), "");
+    return in_group[0] && !strcmp(in_group, out_group);
+}
+
+static void identity_pick(char *out, size_t outsz, const char *choice, const char *original,
+                          const char *pbx, const char *tenant, const char *trunkclid,
+                          const char *explicit)
+{
+    const char *src = pbx;
+    out[0] = '\0';
+    if (choice && !strcmp(choice, "original") && original && original[0])
+        src = original;
+    else if (choice && !strcmp(choice, "tenant") && tenant && tenant[0])
+        src = tenant;
+    else if (choice && !strcmp(choice, "trunk") && trunkclid && trunkclid[0])
+        src = trunkclid;
+    else if (choice && !strcmp(choice, "explicit") && explicit && explicit[0])
+        src = explicit;
+    else if (pbx && pbx[0])
+        src = pbx;
+    else if (tenant && tenant[0])
+        src = tenant;
+    else if (trunkclid && trunkclid[0])
+        src = trunkclid;
+    else
+        src = original;
+    if (src && src[0])
+        identity_to_e164(out, outsz, src);
+}
+
 static void country_outbound_clip(agi_session_t *s, char *trunk)
 {
     char chosen[MAX_EXT_LEN] = {'\0'};
@@ -5129,46 +5334,108 @@ static void country_outbound_clip(agi_session_t *s, char *trunk)
         agi_exec(s, "Set", "CALLERID(pres)=prohib");
     }
 
-    if (external && !emergency_number[0]) {
+    {
+        char policy[512] = {'\0'};
+        char inbound[64] = {'\0'};
+        char tenantclid[MAX_EXT_LEN] = {'\0'};
         char original[MAX_EXT_LEN] = {'\0'};
+        char from_choice[16], pai_choice[16], div_choice[16];
+        char from_fmt[16], pai_fmt[16], div_fmt[16];
+        char from_explicit[MAX_EXT_LEN], pai_explicit[MAX_EXT_LEN];
+        char from_num[MAX_EXT_LEN] = {'\0'}, pai_num[MAX_EXT_LEN] = {'\0'};
+        char div_num[MAX_EXT_LEN] = {'\0'}, formatted[MAX_EXT_LEN] = {'\0'};
         const char *caller = s->call->callerid;
+        int hairpin = external && !emergency_number[0];
+        int same = 0;
         int anonymous = !caller[0] ||
             !strcasecmp(caller, "anonymous") || !strcasecmp(caller, "unknown") ||
             !strcasecmp(caller, "withheld") || !strcasecmp(caller, "restricted") ||
             !strcasecmp(caller, "unavailable");
 
-        if (!anonymous) {
-            /* Hairpin: preserve the original caller and identify the diverting PBX separately. */
-            if (country_derive(original, sizeof(original), caller) ||
-                country_local_expand(original, sizeof(original), caller)) {
-                snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", original);
+        identity_to_e164(tenantclid, sizeof(tenantclid), g_cluster_cfg.clusterclid);
+        if (tenantclid[0] == '\0')
+            strlcpy(tenantclid, chosen, sizeof(tenantclid));
+        if (!anonymous)
+            identity_to_e164(original, sizeof(original), caller);
+
+        identity_load_policy(trunk, policy, sizeof(policy));
+        identity_inbound_trunk(s, inbound, sizeof(inbound));
+        same = hairpin && identity_same_carrier(inbound, trunk, policy);
+
+        if (hairpin) {
+            identity_policy_value(policy, same ? "same_from" : "cross_from",
+                                  from_choice, sizeof(from_choice), "original");
+            identity_policy_value(policy, same ? "same_pai" : "cross_pai",
+                                  pai_choice, sizeof(pai_choice), "tenant");
+            identity_policy_value(policy, "diversion", div_choice, sizeof(div_choice), "pbx");
+        } else {
+            identity_policy_value(policy, "direct_from", from_choice, sizeof(from_choice), "pbx");
+            identity_policy_value(policy, "direct_pai", pai_choice, sizeof(pai_choice), "tenant");
+            identity_policy_value(policy, "diversion", div_choice, sizeof(div_choice),
+                                  (country_forwarded || s->call->rdnis_is_set) ? "pbx" : "omit");
+        }
+        if (!identity_allowed(from_choice, "original,pbx,tenant,trunk,explicit"))
+            strlcpy(from_choice, hairpin ? "original" : "pbx", sizeof(from_choice));
+        if (!identity_allowed(pai_choice, "original,pbx,tenant,trunk,explicit"))
+            strlcpy(pai_choice, "tenant", sizeof(pai_choice));
+        if (!identity_allowed(div_choice, "omit,original,pbx,tenant,trunk,explicit"))
+            strlcpy(div_choice, hairpin ? "pbx" : "omit", sizeof(div_choice));
+
+        identity_policy_value(policy, "from_format", from_fmt, sizeof(from_fmt), "plus");
+        identity_policy_value(policy, "pai_format", pai_fmt, sizeof(pai_fmt), "plus");
+        identity_policy_value(policy, "diversion_format", div_fmt, sizeof(div_fmt), "plus");
+        identity_policy_value(policy, "from_number", from_explicit, sizeof(from_explicit), "");
+        identity_policy_value(policy, "pai_number", pai_explicit, sizeof(pai_explicit), "");
+
+        identity_pick(from_num, sizeof(from_num), from_choice, original, chosen, tenantclid,
+                      trunkclid, from_explicit);
+        identity_pick(pai_num, sizeof(pai_num), pai_choice, original, chosen, tenantclid,
+                      trunkclid, pai_explicit);
+        if (strcmp(div_choice, "omit"))
+            identity_pick(div_num, sizeof(div_num), div_choice, original, chosen, tenantclid,
+                          trunkclid, from_explicit);
+
+        if (hairpin) {
+            if (!anonymous && from_num[0] &&
+                (strcmp(from_choice, "original") || original[0])) {
+                identity_apply_format(formatted, sizeof(formatted), from_num, from_fmt);
+                snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", formatted);
+                agi_exec(s, "Set", clidstrng);
+            } else if (anonymous && (from_num[0] || chosen[0])) {
+                agi_exec(s, "Set", "CALLERID(pres)=prohib");
+                identity_apply_format(formatted, sizeof(formatted),
+                                      from_num[0] ? from_num : chosen, from_fmt);
+                snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", formatted);
                 agi_exec(s, "Set", clidstrng);
             }
             /* Alphanumeric and short service callers remain as received. */
-        } else if (chosen[0]) {
-            agi_exec(s, "Set", "CALLERID(pres)=prohib");
-            snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", chosen);
+
+            if (div_num[0]) {
+                identity_apply_format(formatted, sizeof(formatted), div_num, div_fmt);
+                country_set_diversion(s, formatted);
+            } else if (s->call->rdnis_is_set) {
+                agi_exec(s, "Set", "CALLERID(RDNIS)=");
+            }
+        } else if (from_num[0] || chosen[0]) {
+            identity_apply_format(formatted, sizeof(formatted),
+                                  from_num[0] ? from_num : chosen, from_fmt);
+            snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", formatted);
             agi_exec(s, "Set", clidstrng);
+            if (div_num[0]) {
+                identity_apply_format(formatted, sizeof(formatted), div_num, div_fmt);
+                country_set_diversion(s, formatted);
+            }
+        } else if (country_forwarded) {
+            agi_exec(s, "Set", "CALLERID(pres)=prohib");
         }
 
-        if (chosen[0]) {
-            country_set_diversion(s, chosen);
-        } else if (s->call->rdnis_is_set) {
-            /* Do not send an internal extension or an upstream diversion as our identity. */
-            agi_exec(s, "Set", "CALLERID(RDNIS)=");
+        if (identity_send_pai(trunk) && pai_num[0]) {
+            identity_apply_format(formatted, sizeof(formatted), pai_num, pai_fmt);
+            agi_set_variable(s, "__PBX3_PAID", formatted);
+        } else {
+            agi_set_variable(s, "__PBX3_PAID", "");
         }
         return;
-    }
-
-    if (chosen[0]) {
-        snprintf(clidstrng, sizeof(clidstrng), "CALLERID(number)=%s", chosen);
-        agi_exec(s, "Set", clidstrng);
-        if (country_forwarded || external || s->call->rdnis_is_set) {
-            country_set_diversion(s, chosen);
-        }
-    } else if (country_forwarded) {
-        /* Do not present the original external caller as the forwarding tenant. */
-        agi_exec(s, "Set", "CALLERID(pres)=prohib");
     }
 }
 
@@ -5286,7 +5553,9 @@ void outboundClip(agi_session_t *s, char *key)
 			snprintf(clidstrng, sizeof(clidstrng), "CALLERID(RDNIS)=%s", clidwork);
 			agi_exec(s, "Set", clidstrng);
 		}
-	}   
+		if (identity_send_pai(key))
+			agi_set_variable(s, "__PBX3_PAID", clidwork);
+	}
 	else {
 		// we have no CLID to set so just log it
 		snprintf(vmsg, sizeof(vmsg), "No override CLID found for outbound call, using key %s", key);
