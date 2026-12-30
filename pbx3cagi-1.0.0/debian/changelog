@@ -1,3 +1,15 @@
+pbx3cagi (1.0.1-1) stable; urgency=medium
+
+  * Serving-country numbering: convert inbound and outbound numbers from
+    the tenant country, including shared-trunk per-tenant transforms.
+  * CoS deny after +E.164 conversion, including INTL; non-+E.164 outbound
+    uses trunks.cos_map. Extension barring and 141 withheld prefix.
+  * Outbound identity: default From / PAID / Diversion recipe; fleet
+    Egress phone outbound treated as a local caller. CDR dest_normalized.
+  * Pair with pbx3 0.0.7-1. Break from 1.0.0-* floors.
+
+ -- Aelintra Telecom Limited <support@aelintra.com>  Wed, 30 Dec 2026 10:30:00 -0500
+
 pbx3cagi (1.0.0-26) stable; urgency=medium
 
   * InNormalize: apply trunks.inbound_transform (same mangle grammar as
