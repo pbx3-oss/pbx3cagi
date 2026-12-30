@@ -1,0 +1,2 @@
+must CALLERID(number)=+35315550123
+exit 0

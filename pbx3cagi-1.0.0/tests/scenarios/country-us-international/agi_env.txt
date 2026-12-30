@@ -1,0 +1,11 @@
+agi_network: no
+agi_channel: PJSIP/testex01-00000001
+agi_context: testtn01
+agi_extension: 011442079460900
+agi_callerid: 1101
+agi_calleridname: Ext 1101
+agi_uniqueid: test.cos-allow-uk-geo
+agi_dnid: 011442079460900
+agi_rdnis: unknown
+agi_type: PJSIP
+agi_language: en

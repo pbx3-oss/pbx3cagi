@@ -1,0 +1,5 @@
+must SET VARIABLE __PBX3_EDGE_CALL "kind=emergency;tenant=testtn01;country=FR;number=15"
+must EXEC Dial PJSIP/15@Egress
+must b(pbx3-pre-dial^s^1)
+must-not @SimA
+exit 0

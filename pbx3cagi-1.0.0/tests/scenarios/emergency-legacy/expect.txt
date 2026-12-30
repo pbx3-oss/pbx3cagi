@@ -1,0 +1,3 @@
+must EXEC Dial
+must-not __PBX3_EDGE_CALL
+exit 0

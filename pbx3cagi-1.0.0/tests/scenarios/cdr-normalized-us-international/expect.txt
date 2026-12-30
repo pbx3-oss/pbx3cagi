@@ -1,0 +1,4 @@
+must EXEC Dial
+must EXEC Set CDR(dst_normalized)=+252612345678
+must EXEC Set CDR(dst_tenant)=testtn01
+exit 0

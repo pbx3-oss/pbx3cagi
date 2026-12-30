@@ -1,0 +1,3 @@
+must EXEC Dial PJSIP/18@SimB
+must-not @SimA
+exit 0

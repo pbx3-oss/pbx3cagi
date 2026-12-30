@@ -1,0 +1,3 @@
+must TIMEOUT(absolute)=14400
+must EXEC Dial
+exit 0

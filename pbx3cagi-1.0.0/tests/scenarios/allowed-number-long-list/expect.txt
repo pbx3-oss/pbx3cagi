@@ -1,0 +1,2 @@
+must EXEC Dial
+exit 0

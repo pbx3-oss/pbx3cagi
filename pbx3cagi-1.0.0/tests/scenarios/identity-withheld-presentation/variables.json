@@ -1,0 +1,7 @@
+{
+  "PBX3_INBOUND": "1",
+  "PBX3_FWD_TENANT": "testtn01",
+  "PBX3_FWD_EXT": "testex02",
+  "PBX3_FWD_XFER": "|",
+  "CALLERID(pres)": "prohib_user_network"
+}

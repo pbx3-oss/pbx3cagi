@@ -1,0 +1,6 @@
+must CALLERID(number)=+442079460100
+must SET VARIABLE __PBX3_PAID "+442079460100"
+must-not CALLERID(number)=1101
+must-not CALLERID(RDNIS)=
+must EXEC Dial PJSIP/+442079460900@Egress
+exit 0

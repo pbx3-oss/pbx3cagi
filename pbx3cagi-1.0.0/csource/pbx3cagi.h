@@ -90,6 +90,8 @@ typedef struct cluster_cfg {
     char fqdn[128]; /* tenant SIP domain (cluster.fqdn / cname) for RURI */
     char shortuid[MAX_CLUSTER_LEN]; /* cluster.shortuid for GROUP keys + logs */
     char countrycode[8];            /* cluster.countrycode for CoS INTL */
+    char serving_country[8];
+    char serving_country_prefixes[16];
 } cluster_cfg_t;
 
 /* Instance globals concurrency caps (same SQLite as cluster; pkey=global). */
@@ -164,6 +166,9 @@ void Mangle(agi_session_t *s, char *preSel, char *transformList, char *data,
             char *out, size_t outsz);
 void RecGreet(agi_session_t *s);
 void OutRoute(agi_session_t *s);
+void E164Dial(agi_session_t *s);
+void LocalDial(agi_session_t *s);
+void EmergencyDial(agi_session_t *s);
 void OutTrunk(agi_session_t *s, char *key);
 void OutVoip(agi_session_t *s, char *key);
 /** Tenant short dial: prefix → target_fqdn via Egress/SBC (fleet). */

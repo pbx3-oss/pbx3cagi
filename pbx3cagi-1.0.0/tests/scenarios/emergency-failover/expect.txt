@@ -1,0 +1,5 @@
+must EXEC Dial PJSIP/17@SimA
+must EXEC Dial PJSIP/17@SimB
+must-not @Other
+must-not EXEC Congestion
+exit 0

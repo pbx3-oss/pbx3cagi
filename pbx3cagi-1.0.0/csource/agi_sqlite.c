@@ -73,6 +73,8 @@ static void cluster_cfg_apply_defaults(cluster_cfg_t *cfg)
     cfg->holiday_force_dest[0] = '\0';
     cfg->shortuid[0] = '\0';
     strlcpy(cfg->countrycode, "44", sizeof(cfg->countrycode));
+    cfg->serving_country[0] = '\0';
+    cfg->serving_country_prefixes[0] = '\0';
 }
 
 static void instance_concur_apply_defaults(instance_concur_cfg_t *cfg)
@@ -381,6 +383,27 @@ int load_cluster_cfg(const char *cluster_pkey, cluster_cfg_t *cfg)
                 }
             }
             sqlite3_finalize(ccstmt);
+        }
+    }
+    /* Older databases do not have serving-country columns. */
+    {
+        sqlite3_stmt *scstmt = NULL;
+        char scq[320];
+        snprintf(scq, sizeof(scq),
+                 "SELECT serving_country,serving_country_prefixes FROM cluster WHERE pkey='%s' OR shortuid='%s'",
+                 esc, esc);
+        if (sqlite3_prepare_v2(handle, scq, -1, &scstmt, NULL) == SQLITE_OK)
+        {
+            if (sqlite3_step(scstmt) == SQLITE_ROW)
+            {
+                const unsigned char *country = sqlite3_column_text(scstmt, 0);
+                const unsigned char *prefixes = sqlite3_column_text(scstmt, 1);
+                if (country != NULL)
+                    strlcpy(cfg->serving_country, (const char *)country, sizeof(cfg->serving_country));
+                if (prefixes != NULL)
+                    strlcpy(cfg->serving_country_prefixes, (const char *)prefixes, sizeof(cfg->serving_country_prefixes));
+            }
+            sqlite3_finalize(scstmt);
         }
     }
     return 0;

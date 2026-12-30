@@ -1,0 +1,3 @@
+must SET VARIABLE __PBX3_EDGE_CALL "kind=service;tenant=testtn01;country=FR;number=118"
+must EXEC Dial PJSIP/118@Egress
+exit 0

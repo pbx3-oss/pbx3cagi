@@ -1,0 +1,3 @@
+must-not CALLERID(number)=+
+must-not __PBX3_INBOUND
+exit 0

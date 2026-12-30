@@ -1,0 +1,5 @@
+must EXEC Dial PJSIP/+442079460900@SoloTrunk
+must-not EXEC Hangup
+must-not SET VARIABLE PBX3_COS_DENY
+exit 0
+must-not EXEC Dial PJSIP/+332079460900@SoloTrunk
